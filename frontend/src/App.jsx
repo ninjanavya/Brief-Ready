@@ -1,11 +1,15 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import ClarificationsSection from './components/ClarificationsSection.jsx'
+import ConfirmDiscardDialog from './components/ConfirmDiscardDialog.jsx'
 import DeliverablesSection from './components/DeliverablesSection.jsx'
 import FinalBriefSection from './components/FinalBriefSection.jsx'
 import FindingsGroup from './components/FindingsGroup.jsx'
 import { buildFinalBrief } from './utils/buildFinalBrief.js'
 
 const CLASSIFICATION_ORDER = ['Confirmed', 'Unclear', 'Missing']
+const MAX_PROJECT_REQUEST_LENGTH = 10000
+const HEALTH_CHECK_TIMEOUT_MS = 10000
+const API_REQUEST_TIMEOUT_MS = 100000
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '')
   .trim()
   .replace(/\/+$/, '')
@@ -21,17 +25,39 @@ function formatErrorMessage(data, status) {
   if (Array.isArray(data?.detail) && data.detail.length > 0) {
     return data.detail.map((item) => item.msg || JSON.stringify(item)).join('; ')
   }
+  if (status === 504) {
+    return 'The request timed out on the server. Please try again.'
+  }
+  if (status === 502 || status === 503) {
+    return 'The AI service is temporarily unavailable. Please try again shortly.'
+  }
   return `Request failed with HTTP ${status}.`
 }
 
 async function postJson(path, payload) {
-  const response = await fetch(buildApiUrl(path), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(payload),
-  })
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), API_REQUEST_TIMEOUT_MS)
+
+  let response
+  try {
+    response = await fetch(buildApiUrl(path), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    })
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new Error('The request timed out. Please try again.')
+    }
+    throw new Error(
+      'Unable to reach the server. Please check your connection and try again.',
+    )
+  } finally {
+    clearTimeout(timeoutId)
+  }
 
   let data = null
   try {
@@ -66,6 +92,7 @@ function App() {
 
   const [editedBriefText, setEditedBriefText] = useState(null)
   const [copyState, setCopyState] = useState(null)
+  const [pendingDiscardAction, setPendingDiscardAction] = useState(null)
 
   const analysisEpochRef = useRef(0)
   const clarificationsRequestRef = useRef(0)
@@ -73,6 +100,11 @@ function App() {
 
   useEffect(() => {
     const controller = new AbortController()
+    let timedOut = false
+    const timeoutId = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, HEALTH_CHECK_TIMEOUT_MS)
 
     async function checkHealth() {
       try {
@@ -85,25 +117,23 @@ function App() {
         const data = await response.json()
         setBackendStatus(data?.status === 'ok' ? 'connected' : 'disconnected')
       } catch (err) {
-        if (err.name !== 'AbortError') {
+        if (err.name !== 'AbortError' || timedOut) {
           setBackendStatus('disconnected')
         }
+      } finally {
+        clearTimeout(timeoutId)
       }
     }
 
     checkHealth()
 
-    return () => controller.abort()
+    return () => {
+      clearTimeout(timeoutId)
+      controller.abort()
+    }
   }, [])
 
-  async function handleSubmit(event) {
-    event.preventDefault()
-
-    if (!projectRequest.trim()) {
-      setError('Please enter or paste a project request before generating a brief.')
-      return
-    }
-
+  async function executeAnalyze() {
     const activeAnalysisId = ++analysisEpochRef.current
     clarificationsRequestRef.current += 1
     deliverablesRequestRef.current += 1
@@ -146,6 +176,33 @@ function App() {
         setIsAnalyzing(false)
       }
     }
+  }
+
+  async function handleSubmit(event) {
+    event.preventDefault()
+
+    if (isAnalyzing || pendingDiscardAction !== null) {
+      return
+    }
+
+    if (!projectRequest.trim()) {
+      setError('Please enter or paste a project request before generating a brief.')
+      return
+    }
+
+    if (projectRequest.length > MAX_PROJECT_REQUEST_LENGTH) {
+      setError(
+        `Project request must be ${MAX_PROJECT_REQUEST_LENGTH.toLocaleString()} characters or fewer.`,
+      )
+      return
+    }
+
+    if (editedBriefText !== null) {
+      setPendingDiscardAction('analyze')
+      return
+    }
+
+    await executeAnalyze()
   }
 
   async function handleGenerateClarifications() {
@@ -253,12 +310,44 @@ function App() {
     setCopyState(null)
   }
 
-  function handleResetBrief() {
+  function applyResetBrief() {
     if (!analysis) {
       return
     }
     setEditedBriefText(null)
     setCopyState(null)
+  }
+
+  function handleResetBrief() {
+    if (!analysis || pendingDiscardAction !== null) {
+      return
+    }
+    if (editedBriefText !== null) {
+      setPendingDiscardAction('sync')
+      return
+    }
+    applyResetBrief()
+  }
+
+  const handleCancelDiscard = useCallback(() => {
+    setPendingDiscardAction(null)
+  }, [])
+
+  async function handleConfirmDiscard() {
+    const action = pendingDiscardAction
+    if (!action) {
+      return
+    }
+    setPendingDiscardAction(null)
+
+    if (action === 'sync') {
+      applyResetBrief()
+      return
+    }
+
+    if (action === 'analyze' && !isAnalyzing) {
+      await executeAnalyze()
+    }
   }
 
   const generatedBrief = analysis
@@ -351,12 +440,26 @@ function App() {
         <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6">
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
-              <label
-                htmlFor="project-request"
-                className="block text-sm font-semibold text-slate-900"
-              >
-                Client Project Request
-              </label>
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <label
+                  htmlFor="project-request"
+                  className="block text-sm font-semibold text-slate-900"
+                >
+                  Client Project Request
+                </label>
+                <span
+                  className={`text-xs font-medium ${
+                    projectRequest.length >= MAX_PROJECT_REQUEST_LENGTH
+                      ? 'text-rose-700'
+                      : projectRequest.length >= MAX_PROJECT_REQUEST_LENGTH * 0.9
+                        ? 'text-amber-700'
+                        : 'text-slate-500'
+                  }`}
+                >
+                  {projectRequest.length.toLocaleString()} /{' '}
+                  {MAX_PROJECT_REQUEST_LENGTH.toLocaleString()} characters
+                </span>
+              </div>
               <p className="mt-1 text-sm text-slate-600">
                 Paste the raw message, email, or brief below to analyze what is clear, vague, or missing.
               </p>
@@ -364,11 +467,16 @@ function App() {
                 id="project-request"
                 name="project_request"
                 rows={6}
+                maxLength={MAX_PROJECT_REQUEST_LENGTH}
                 value={projectRequest}
                 onChange={(event) => setProjectRequest(event.target.value)}
                 placeholder="Paste a project request here..."
                 className="mt-3 block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
               />
+              <p className="mt-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs leading-relaxed text-slate-600">
+                <span className="font-semibold text-slate-700">Privacy notice:</span>{' '}
+                Submitted project requests are sent to Google&apos;s Gemini API for AI processing. Do not submit passwords, confidential client information, or sensitive personal data. BriefReady does not currently provide persistent project storage.
+              </p>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -377,7 +485,7 @@ function App() {
               </span>
               <button
                 type="submit"
-                disabled={isAnalyzing}
+                disabled={isAnalyzing || pendingDiscardAction !== null}
                 className="inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {isAnalyzing ? (
@@ -485,6 +593,12 @@ function App() {
           </div>
         )}
       </main>
+
+      <ConfirmDiscardDialog
+        action={pendingDiscardAction}
+        onCancel={handleCancelDiscard}
+        onConfirm={handleConfirmDiscard}
+      />
     </div>
   )
 }

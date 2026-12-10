@@ -1,9 +1,9 @@
+import logging
 import os
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from google.genai.errors import APIError
-from pydantic import BaseModel, Field
 
 from analysis import (
     AnalysisValidationError,
@@ -25,10 +25,14 @@ from deliverables import (
 )
 from gemini_client import (
     GeminiConfigError,
-    generate_text,
+    GeminiServiceError,
+    GeminiTimeoutError,
     get_default_model,
     get_gemini_api_key,
 )
+from rate_limiter import enforce_ai_rate_limit
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_LOCAL_CORS_ORIGINS = (
     "http://localhost:5173",
@@ -62,20 +66,6 @@ app.add_middleware(
 )
 
 
-class GenerateRequest(BaseModel):
-    """Request payload for Gemini text generation."""
-
-    prompt: str = Field(..., min_length=1)
-    model: str | None = None
-
-
-class GenerateResponse(BaseModel):
-    """Response payload containing generated Gemini output."""
-
-    text: str
-    model: str
-
-
 @app.get("/health")
 @app.get("/api/health")
 def health_check():
@@ -93,46 +83,73 @@ def gemini_health_check():
     }
 
 
-@app.post("/api/gemini/generate", response_model=GenerateResponse)
-def gemini_generate(payload: GenerateRequest):
-    """Generate a response from Gemini using the configured backend client."""
+def _run_ai_endpoint(handler, *args):
+    """Execute an AI handler and map failures to safe, user-friendly HTTP responses."""
     try:
-        text, model = generate_text(prompt=payload.prompt, model=payload.model)
+        return handler(*args)
     except GeminiConfigError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        logger.error("Gemini configuration error: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="AI service is not configured on the server.",
+        ) from exc
+    except GeminiTimeoutError as exc:
+        logger.warning("Gemini request timed out: %s", exc)
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except GeminiServiceError as exc:
+        logger.warning("Gemini service error: %s", exc)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except APIError as exc:
-        raise HTTPException(status_code=502, detail=f"Gemini API error: {exc}") from exc
-    return GenerateResponse(text=text, model=model)
+        logger.warning("Unhandled Gemini APIError (code=%s)", getattr(exc, "code", None))
+        raise HTTPException(
+            status_code=502,
+            detail="The AI service could not complete the request. Please try again.",
+        ) from exc
+    except (
+        AnalysisValidationError,
+        ClarificationValidationError,
+        DeliverablesValidationError,
+    ) as exc:
+        logger.warning("AI output validation error: %s", exc)
+        raise HTTPException(
+            status_code=502,
+            detail="The AI returned an invalid response. Please try again.",
+        ) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Unexpected error while handling AI endpoint")
+        raise HTTPException(
+            status_code=500,
+            detail="An unexpected server error occurred. Please try again.",
+        ) from exc
 
 
-@app.post("/api/analyze", response_model=AnalyzeResponse)
+@app.post(
+    "/api/analyze",
+    response_model=AnalyzeResponse,
+    dependencies=[Depends(enforce_ai_rate_limit)],
+)
 def analyze_brief(payload: AnalyzeRequest):
     """Extract Confirmed, Unclear, and Missing requirements from a project request."""
-    try:
-        return analyze_project_request(payload.project_request)
-    except GeminiConfigError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except (APIError, AnalysisValidationError) as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return _run_ai_endpoint(analyze_project_request, payload.project_request)
 
 
-@app.post("/api/clarifications", response_model=ClarificationsResponse)
+@app.post(
+    "/api/clarifications",
+    response_model=ClarificationsResponse,
+    dependencies=[Depends(enforce_ai_rate_limit)],
+)
 def create_clarifications(payload: ClarificationsRequest):
     """Generate prioritized clarification questions for Unclear and Missing findings."""
-    try:
-        return generate_clarifications(payload)
-    except GeminiConfigError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except (APIError, ClarificationValidationError) as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return _run_ai_endpoint(generate_clarifications, payload)
 
 
-@app.post("/api/deliverables", response_model=DeliverablesResponse)
+@app.post(
+    "/api/deliverables",
+    response_model=DeliverablesResponse,
+    dependencies=[Depends(enforce_ai_rate_limit)],
+)
 def create_deliverables(payload: DeliverablesRequest):
     """Generate a practical deliverables checklist from analysis findings."""
-    try:
-        return generate_deliverables(payload)
-    except GeminiConfigError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except (APIError, DeliverablesValidationError) as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return _run_ai_endpoint(generate_deliverables, payload)
