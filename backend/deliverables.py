@@ -25,13 +25,17 @@ Strict rules:
 1. Base checklist items ONLY on Confirmed requirements and clearly necessary baseline deliverables (such as resolving core structure/content or deployment readiness). Do not invent new scope or add unnecessary baseline deliverables.
 2. When the overall project type (e.g., "portfolio website") is explicitly confirmed in `findings`, always include a top-level `Confirmed` core project deliverable for building that overall project type, separate from any unconfirmed page structure or architecture (such as "single-page" when marked `Unclear`).
 3. Mark a deliverable `"Confirmed"` (with `requires_confirmation: false`) ONLY when its entire stated title and description are directly supported by `Confirmed` findings. NEVER treat implementation details, content, design, layout, backend processing, third-party integrations, QA/testing, hosting, or deployment as `"Confirmed"` unless explicitly supported by the client's `project_request` and `Confirmed` findings (if the client explicitly confirmed one of those, such as a responsive layout or backend API, that explicitly requested part may be `"Confirmed"`).
-4. NEVER assume or invent unspecified features (e.g., do not add CMS, blog, admin panel, user accounts, analytics, or a specific contact form unless explicitly confirmed) or unspecified technologies, frameworks, languages, or hosting providers (e.g., do not name React, WordPress, Webflow, AWS, Vercel, etc. unless explicitly confirmed).
-5. If a deliverable touches both a `Confirmed` requirement and `Unclear` or `Missing` information, EITHER split the strictly confirmed capability into a concise `"Confirmed"` deliverable (whose description makes no unconfirmed claims about design, layout, content inputs, backend handling, or hosting) and place the unresolved part in a separate `"Requires Confirmation"` deliverable, OR mark the dependent deliverable `"Requires Confirmation"` (with `requires_confirmation: true`). Never include unresolved caveats or pending clarifications inside a `"Confirmed"` deliverable's description.
+4. NEVER assume or invent unspecified features (e.g., do not add CMS, blog, admin panel, user accounts, analytics, or a specific contact form unless explicitly confirmed), unspecified delivery channels (e.g., do not assume email, SMS, push notifications, or webhooks unless explicitly confirmed), unspecified design-process artifacts (e.g., do not add wireframes, mockups, prototypes, Figma files, style guides, or user flows unless explicitly confirmed), or unspecified technologies, frameworks, languages, hosting providers, or hosting assignments (e.g., do not assign frontend hosting or database hosting to a provider unless explicitly confirmed).
+5. ALWAYS split confirmed scope from unresolved scope whenever a `Confirmed` requirement or technology coexists with `Unclear` or `Missing` specifics, rather than collapsing them together into a single `"Requires Confirmation"` deliverable:
+   - Emit concise `"Confirmed"` deliverables for the explicitly confirmed capabilities, frameworks, or platforms (strictly scoped with no unconfirmed assumptions about design artifacts, delivery channels, or component hosting placement).
+   - Emit separate `"Requires Confirmation"` deliverables (with `requires_confirmation: true`) for the unresolved specifics, missing details, or dependent implementation choices. Never include unresolved caveats or pending clarifications inside a `"Confirmed"` deliverable's description.
 6. Examples:
-   - If "let potential clients reach out" is `Confirmed` without specifying how, either keep the confirmed capability strictly scoped without naming a mechanism or mark contact implementation `"Requires Confirmation"` rather than assuming a contact form.
-   - If "contact form" is `Confirmed` while hosting/integrations are `Missing`, keep any `"Confirmed"` deliverable strictly scoped to the requested contact form without claiming backend submission handling as `"Confirmed"`.
+   - If `"Order confirmation"` is `Confirmed` while its delivery channel is `Unclear` or `Missing`, emit a separate `"Confirmed"` deliverable for the order confirmation capability itself (without mentioning email, SMS, push, or notifications) AND a separate `"Requires Confirmation"` deliverable for confirming and implementing the delivery channel.
+   - If `"let potential clients reach out"` is `Confirmed` without specifying how, emit a `"Confirmed"` deliverable strictly scoped to enabling client contact without naming a mechanism AND a separate `"Requires Confirmation"` deliverable for confirming the contact implementation rather than assuming a contact form.
+   - If technologies or platforms such as React, FastAPI, PostgreSQL, Heroku, or Cloudflare are `Confirmed` while frontend hosting or database hosting details are `Missing` or `Unclear`, emit separate `"Confirmed"` deliverables for those confirmed technologies/platforms (without claiming unconfirmed component-to-hosting assignments) AND separate `"Requires Confirmation"` deliverables for frontend hosting and database hosting setup.
+   - If `"UI design"` is `Confirmed`, keep the `"Confirmed"` design deliverable strictly at the requested level—do not introduce wireframes, mockups, prototypes, Figma files, or style guides unless explicitly confirmed.
    - Baseline items (such as deployment readiness, hosting setup, content inventory, or visual styling) whose specifics are not explicitly confirmed in `project_request` MUST use status `"Requires Confirmation"`.
-7. Avoid duplicate or overlapping checklist items. Consolidate overlapping `Confirmed` findings (such as "Build a website" and "Portfolio content type") into one core deliverable rather than emitting near-duplicate entries, while keeping each item concise and distinct.
+7. Avoid duplicate or overlapping checklist items and never repeat consecutive words (e.g., write `"notification"`, not `"notification notification"`). Consolidate overlapping `Confirmed` findings (such as `"Build a website"` and `"Portfolio content type"`) into one core deliverable rather than emitting near-duplicate entries, while keeping each item concise and distinct.
 8. Ensure EVERY `Confirmed` finding—especially security, authentication, access-control (RBAC, permissions, MFA/2FA), encryption, and audit-logging requirements—is represented in `deliverables` and explicitly cited in `based_on`.
 9. Include an accurate `based_on` reference naming the exact `findings` supporting each deliverable (listing the supporting `Confirmed` requirement(s), and any related `Unclear` or `Missing` dependencies or baseline necessity for `Requires Confirmation` items)."""
 
@@ -81,6 +85,7 @@ class DeliverablesResponse(BaseModel):
     project_request: str
     deliverables: list[DeliverableItem]
     uncovered_confirmed_requirements: list[str] = Field(default_factory=list)
+    downgraded_confirmed_requirements: list[str] = Field(default_factory=list)
 
 
 _UNRESOLVED_DESCRIPTION_PATTERNS = (
@@ -338,7 +343,55 @@ _UNSUPPORTED_SCOPE_RULES: tuple[
     (
         "layout",
         re.compile(r"\b(?:structural\s+layout|layout)\b", re.IGNORECASE),
-        re.compile(r"\b(?:layout|wireframe)\b", re.IGNORECASE),
+        re.compile(r"\b(?:layout|structural\s+layout)\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "wireframes",
+        re.compile(r"\b(?:wireframes?|wireframing)\b", re.IGNORECASE),
+        re.compile(r"\b(?:wireframes?|wireframing)\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "mockups",
+        re.compile(r"\b(?:mock-?ups?|visual\s+mock-?ups?)\b", re.IGNORECASE),
+        re.compile(r"\b(?:mock-?ups?)\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "prototypes",
+        re.compile(r"\b(?:prototypes?|prototyping)\b", re.IGNORECASE),
+        re.compile(r"\b(?:prototypes?|prototyping)\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "figma",
+        re.compile(r"\bfigma\b", re.IGNORECASE),
+        re.compile(r"\bfigma\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "sketch_design_tool",
+        re.compile(r"\bsketch\s+files?\b", re.IGNORECASE),
+        re.compile(r"\bsketch\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "adobe_xd",
+        re.compile(r"\badobe\s+xd\b", re.IGNORECASE),
+        re.compile(r"\badobe\s+xd\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "style_guides",
+        re.compile(r"\b(?:style\s+guides?|design\s+tokens?|ui\s+kits?)\b", re.IGNORECASE),
+        re.compile(r"\b(?:style\s+guides?|design\s+tokens?|ui\s+kits?)\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "user_flows",
+        re.compile(r"\b(?:user\s+flows?|mood\s*boards?|journey\s+maps?)\b", re.IGNORECASE),
+        re.compile(r"\b(?:user\s+flows?|mood\s*boards?|journey\s+maps?)\b", re.IGNORECASE),
         None,
     ),
     (
@@ -435,6 +488,68 @@ _UNSUPPORTED_SCOPE_RULES: tuple[
         re.compile(r"\b(?:hosting|deployment|deploy)\b", re.IGNORECASE),
     ),
     (
+        "frontend_hosting",
+        re.compile(
+            r"\b(?:(?:frontend|front-end|client-side|react|vue|angular|next\.?js)\s+"
+            r"(?:hosting|deployment|deploy)|"
+            r"(?:host(?:ing)?|deploy(?:ing|ment)?)(?:\s+(?:on|to)\s+[a-z0-9.-]+){0,2}"
+            r"(?:\s+(?:for|of|the|a))*\s+"
+            r"(?:frontend|front-end|client-side|react|vue|angular|next\.?js))\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:(?:frontend|front-end|client-side|react|vue|angular|next\.?js)\s+"
+            r"(?:hosting|host|hosted|deployment|deploy|deployed)|"
+            r"(?:host(?:ing|ed)?|deploy(?:ing|ment|ed)?)(?:\s+(?:on|to)\s+[a-z0-9.-]+){0,2}"
+            r"(?:\s+(?:for|of|the|a))*\s+"
+            r"(?:frontend|front-end|client-side|react|vue|angular|next\.?js))\b",
+            re.IGNORECASE,
+        ),
+        None,
+    ),
+    (
+        "database_hosting",
+        re.compile(
+            r"\b(?:(?:database|db|postgresql|postgres|mysql|mongodb|supabase|redis)\s+"
+            r"(?:hosting|deployment|deploy)|"
+            r"managed\s+(?:database|db|postgresql|postgres|mysql|mongodb)|"
+            r"(?:host(?:ing)?|deploy(?:ing|ment)?)(?:\s+(?:on|to)\s+[a-z0-9.-]+){0,2}"
+            r"(?:\s+(?:for|of|the|a))*\s+"
+            r"(?:database|db|postgresql|postgres|mysql|mongodb|supabase|redis))\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:(?:database|db|postgresql|postgres|mysql|mongodb|supabase|redis)\s+"
+            r"(?:hosting|host|hosted|deployment|deploy|deployed)|"
+            r"managed\s+(?:database|db|postgresql|postgres|mysql|mongodb)|"
+            r"(?:host(?:ing|ed)?|deploy(?:ing|ment|ed)?)(?:\s+(?:on|to)\s+[a-z0-9.-]+){0,2}"
+            r"(?:\s+(?:for|of|the|a))*\s+"
+            r"(?:database|db|postgresql|postgres|mysql|mongodb|supabase|redis))\b",
+            re.IGNORECASE,
+        ),
+        None,
+    ),
+    (
+        "backend_hosting",
+        re.compile(
+            r"\b(?:(?:backend|back-end|server-side|fastapi|django|flask)\s+"
+            r"(?:hosting|deployment|deploy)|"
+            r"(?:host(?:ing)?|deploy(?:ing|ment)?)(?:\s+(?:on|to)\s+[a-z0-9.-]+){0,2}"
+            r"(?:\s+(?:for|of|the|a))*\s+"
+            r"(?:backend|back-end|api\s+server|fastapi|django|flask))\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:(?:backend|back-end|server-side|fastapi|django|flask)\s+"
+            r"(?:hosting|host|hosted|deployment|deploy|deployed)|"
+            r"(?:host(?:ing|ed)?|deploy(?:ing|ment|ed)?)(?:\s+(?:on|to)\s+[a-z0-9.-]+){0,2}"
+            r"(?:\s+(?:for|of|the|a))*\s+"
+            r"(?:backend|back-end|api\s+server|fastapi|django|flask))\b",
+            re.IGNORECASE,
+        ),
+        None,
+    ),
+    (
         "domain_ssl",
         re.compile(
             r"\b(?:custom\s+domain|domain\s+setup|dns\s+configuration|ssl\s+certificate)\b",
@@ -451,6 +566,42 @@ _UNSUPPORTED_SCOPE_RULES: tuple[
             re.IGNORECASE,
         ),
         re.compile(r"\b(?:email|emails|notification|notifications|smtp|mail|alerts?)\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "email_delivery",
+        re.compile(
+            r"\b(?:email\s+notifications?|automated\s+emails?|email\s+delivery|"
+            r"email\s+alerts?|send\s+emails?|via\s+email|by\s+email|"
+            r"email\s+confirmation|email\s+channel|emails?)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(r"\b(?:email|emails|smtp|mail)\b", re.IGNORECASE),
+        None,
+    ),
+    (
+        "sms_delivery",
+        re.compile(
+            r"\b(?:sms|text\s+messages?|text\s+alerts?|whatsapp\s+messages?)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:sms|text\s+messages?|text\s+alerts?|whatsapp)\b",
+            re.IGNORECASE,
+        ),
+        None,
+    ),
+    (
+        "push_and_channel_delivery",
+        re.compile(
+            r"\b(?:push\s+notifications?|push\s+alerts?|in-app\s+notifications?|"
+            r"delivery\s+channels?|notification\s+channels?|messaging\s+channels?)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:push\s+notifications?|push\s+alerts?|in-app\s+notifications?)\b",
+            re.IGNORECASE,
+        ),
         None,
     ),
     (
@@ -493,9 +644,41 @@ _UNSUPPORTED_SCOPE_RULES: tuple[
 )
 
 
+_CONSECUTIVE_DUPLICATE_WORD_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_'-])([A-Za-z]{2,})(?:[ \t]+\1)+(?![A-Za-z0-9_'-])",
+    re.IGNORECASE,
+)
+# Legitimate grammatical or idiomatic consecutive repeats preserved unless obviously invalid.
+_LEGITIMATE_CONSECUTIVE_WORDS = frozenset(
+    {"had", "that", "can", "will", "do", "did", "very"}
+)
+
+
 def _normalize_text(value: str) -> str:
     """Collapse internal whitespace and lowercase text for deterministic comparisons."""
     return " ".join(value.split()).lower()
+
+
+def _collapse_accidental_duplicate_words(
+    value: str,
+    preserved_sources: tuple[str, ...],
+) -> str:
+    """Collapse accidental consecutive repeated words while preserving legitimate repeats."""
+    normalized_sources = tuple(
+        _normalize_text(source) for source in preserved_sources if source and source.strip()
+    )
+
+    def _replace(match: re.Match[str]) -> str:
+        repeated_phrase = match.group(0)
+        base_word = match.group(1)
+        if base_word.lower() in _LEGITIMATE_CONSECUTIVE_WORDS:
+            return repeated_phrase
+        norm_phrase = _normalize_text(repeated_phrase)
+        if any(_matches_phrase(src, norm_phrase) for src in normalized_sources):
+            return repeated_phrase
+        return base_word
+
+    return _CONSECUTIVE_DUPLICATE_WORD_PATTERN.sub(_replace, value)
 
 
 def _extract_confirmed_references(
@@ -740,12 +923,14 @@ def _has_unsupported_scope_claim(
         if not claim_pattern.search(claim_text):
             continue
         if category in _CATEGORY_TECH_PATTERNS:
-            if unresolved_cat_pat and unresolved_cat_pat.search(unresolved_corpus):
-                return True
             named_in_claim = [
                 pat for pat in _CATEGORY_TECH_PATTERNS[category] if pat.search(claim_text)
             ]
-            if named_in_claim and not all(pat.search(cited_scope_text) for pat in named_in_claim):
+            if named_in_claim:
+                if not all(pat.search(cited_scope_text) for pat in named_in_claim):
+                    return True
+                continue
+            if unresolved_cat_pat and unresolved_cat_pat.search(unresolved_corpus):
                 return True
             if _is_category_tech_authorized(
                 category=category,
@@ -821,14 +1006,22 @@ def _is_finding_covered(
     finding: RequirementFinding,
     deliverables_list: list[DeliverableItem],
     safe_quotes: set[str],
+    *,
+    confirmed_only: bool = True,
 ) -> bool:
-    """Verify whether one or more deliverables cover a Confirmed finding and all its security topics."""
+    """Verify whether deliverables cover a Confirmed finding and all its security topics.
+
+    By default, only `Confirmed` deliverables count as coverage so confirmed capabilities
+    combined solely into `Requires Confirmation` deliverables are not silently marked covered.
+    """
     finding_text = _normalize_text(f"{finding.requirement} {finding.supporting_quote or ''}")
     required_topics, is_general_sec = _extract_security_topics(finding_text)
     is_sec = bool(required_topics or is_general_sec)
     covered_topics: set[str] = set()
 
     for item in deliverables_list:
+        if confirmed_only and item.status != "Confirmed":
+            continue
         norm_based_on = _normalize_text(item.based_on)
         item_text = _normalize_text(f"{item.title} {item.description}")
         referenced = _finding_matches_based_on(norm_based_on, finding, safe_quotes)
@@ -927,10 +1120,32 @@ def validate_deliverables_response(
         findings=findings,
     )
 
+    preserved_text_sources = (
+        original_request,
+        *(f.requirement for f in (findings or [])),
+        *(f.supporting_quote for f in (findings or []) if f.supporting_quote),
+    )
+
     seen_index_by_title: dict[str, int] = {}
     deduplicated: list[DeliverableItem] = []
 
     for item in payload.deliverables:
+        cleaned_title = _collapse_accidental_duplicate_words(
+            item.title,
+            preserved_sources=preserved_text_sources,
+        )
+        cleaned_description = _collapse_accidental_duplicate_words(
+            item.description,
+            preserved_sources=preserved_text_sources,
+        )
+        if cleaned_title != item.title or cleaned_description != item.description:
+            item = item.model_copy(
+                update={
+                    "title": cleaned_title,
+                    "description": cleaned_description,
+                }
+            )
+
         normalized_title = " ".join(item.title.split()).lower()
 
         resolved_status = item.status
@@ -969,12 +1184,25 @@ def validate_deliverables_response(
         deduplicated.append(item)
 
     uncovered_confirmed: list[str] = []
+    downgraded_confirmed: list[str] = []
     if findings_provided:
         safe_quotes_set = set(safe_quote_aliases)
         uncovered_security: list[str] = []
         for finding in confirmed_findings:
-            if not _is_finding_covered(finding, deduplicated, safe_quotes_set):
+            if not _is_finding_covered(
+                finding,
+                deduplicated,
+                safe_quotes_set,
+                confirmed_only=True,
+            ):
                 uncovered_confirmed.append(finding.requirement)
+                if _is_finding_covered(
+                    finding,
+                    deduplicated,
+                    safe_quotes_set,
+                    confirmed_only=False,
+                ):
+                    downgraded_confirmed.append(finding.requirement)
                 if _is_security_finding(finding):
                     uncovered_security.append(finding.requirement)
 
@@ -988,6 +1216,7 @@ def validate_deliverables_response(
         project_request=original_request,
         deliverables=deduplicated,
         uncovered_confirmed_requirements=uncovered_confirmed,
+        downgraded_confirmed_requirements=downgraded_confirmed,
     )
 
 

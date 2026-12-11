@@ -1459,6 +1459,542 @@ class DeliverablesReliabilityTests(unittest.TestCase):
             self.assertEqual(by_title[kept_confirmed].status, "Confirmed", kept_confirmed)
             self.assertFalse(by_title[kept_confirmed].requires_confirmation, kept_confirmed)
 
+    def test_confirmed_stack_and_platforms_stay_confirmed_while_missing_hosting_separated(self):
+        request = (
+            "Build a web application with React, FastAPI, PostgreSQL, Heroku, and Cloudflare."
+        )
+        findings = [
+            _make_finding("React frontend", "Confirmed", "React"),
+            _make_finding("FastAPI backend", "Confirmed", "FastAPI"),
+            _make_finding("PostgreSQL database", "Confirmed", "PostgreSQL"),
+            _make_finding("Heroku platform", "Confirmed", "Heroku"),
+            _make_finding("Cloudflare platform", "Confirmed", "Cloudflare"),
+            _make_finding("Frontend hosting details", "Missing", None),
+            _make_finding("Database hosting details", "Missing", None),
+        ]
+        raw_payload = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "React Frontend Application",
+                        "description": "Build the web application user interface using React.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "React frontend (Confirmed)",
+                    },
+                    {
+                        "title": "FastAPI Backend API",
+                        "description": "Implement the backend server and API with FastAPI.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "FastAPI backend (Confirmed)",
+                    },
+                    {
+                        "title": "PostgreSQL Database Setup",
+                        "description": "Configure the PostgreSQL database.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "PostgreSQL database (Confirmed)",
+                    },
+                    {
+                        "title": "Heroku Hosting Setup",
+                        "description": "Configure Heroku platform hosting.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Heroku platform (Confirmed)",
+                    },
+                    {
+                        "title": "Cloudflare Hosting Setup",
+                        "description": "Configure Cloudflare hosting.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Cloudflare platform (Confirmed)",
+                    },
+                    {
+                        "title": "Frontend Hosting Assignment on Cloudflare",
+                        "description": "Configure hosting on Cloudflare for the React frontend.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "React frontend (Confirmed), Cloudflare platform (Confirmed)",
+                    },
+                    {
+                        "title": "Database Hosting Assignment on Heroku",
+                        "description": "Host PostgreSQL database on Heroku.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "PostgreSQL database (Confirmed), Heroku platform (Confirmed)",
+                    },
+                    {
+                        "title": "FastAPI Backend Deployment on Heroku",
+                        "description": "Deploy FastAPI backend to Heroku.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "FastAPI backend (Confirmed), Heroku platform (Confirmed)",
+                    },
+                    {
+                        "title": "Frontend Hosting Configuration",
+                        "description": "Select and configure the frontend hosting target.",
+                        "status": "Requires Confirmation",
+                        "requires_confirmation": True,
+                        "based_on": "Frontend hosting details (Missing)",
+                    },
+                    {
+                        "title": "Database Hosting Configuration",
+                        "description": "Select and configure the database hosting target.",
+                        "status": "Requires Confirmation",
+                        "requires_confirmation": True,
+                        "based_on": "Database hosting details (Missing)",
+                    },
+                ]
+            }
+        )
+
+        result = deliverables.validate_deliverables_response(
+            raw_text=raw_payload,
+            original_request=request,
+            findings=findings,
+        )
+        by_title = {item.title: item for item in result.deliverables}
+
+        for confirmed_title in (
+            "React Frontend Application",
+            "FastAPI Backend API",
+            "PostgreSQL Database Setup",
+            "Heroku Hosting Setup",
+            "Cloudflare Hosting Setup",
+        ):
+            self.assertEqual(by_title[confirmed_title].status, "Confirmed", confirmed_title)
+            self.assertFalse(by_title[confirmed_title].requires_confirmation, confirmed_title)
+
+        for downgraded_or_pending in (
+            "Frontend Hosting Assignment on Cloudflare",
+            "Database Hosting Assignment on Heroku",
+            "FastAPI Backend Deployment on Heroku",
+            "Frontend Hosting Configuration",
+            "Database Hosting Configuration",
+        ):
+            self.assertEqual(
+                by_title[downgraded_or_pending].status,
+                "Requires Confirmation",
+                downgraded_or_pending,
+            )
+            self.assertTrue(
+                by_title[downgraded_or_pending].requires_confirmation,
+                downgraded_or_pending,
+            )
+
+        self.assertEqual(result.uncovered_confirmed_requirements, [])
+        self.assertIn(
+            "frontend hosting and database hosting",
+            deliverables.DELIVERABLES_SYSTEM_INSTRUCTION,
+        )
+
+    def test_order_confirmation_separated_from_unresolved_delivery_channel(self):
+        request = "Build a store checkout with order confirmation."
+        findings = [
+            _make_finding("Store checkout", "Confirmed", "store checkout"),
+            _make_finding("Order confirmation", "Confirmed", "order confirmation"),
+            _make_finding("Order confirmation delivery channel", "Missing", None),
+        ]
+        raw_payload = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "Store Checkout",
+                        "description": "Implement the store checkout flow.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Store checkout (Confirmed)",
+                    },
+                    {
+                        "title": "Order Confirmation",
+                        "description": "Provide order confirmation when an order is completed.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Order confirmation (Confirmed)",
+                    },
+                    {
+                        "title": "Order Confirmation Delivery Channel",
+                        "description": "Confirm and implement the order confirmation delivery channel.",
+                        "status": "Requires Confirmation",
+                        "requires_confirmation": True,
+                        "based_on": (
+                            "Order confirmation (Confirmed), "
+                            "Order confirmation delivery channel (Missing)"
+                        ),
+                    },
+                    {
+                        "title": "Order Confirmation via Email",
+                        "description": "Send order confirmation by email.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Order confirmation (Confirmed)",
+                    },
+                    {
+                        "title": "Order Confirmation via SMS",
+                        "description": "Send order confirmation via SMS text message.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Order confirmation (Confirmed)",
+                    },
+                    {
+                        "title": "Order Confirmation Push Notification",
+                        "description": "Send push notifications for order confirmation.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Order confirmation (Confirmed)",
+                    },
+                ]
+            }
+        )
+
+        result = deliverables.validate_deliverables_response(
+            raw_text=raw_payload,
+            original_request=request,
+            findings=findings,
+        )
+        by_title = {item.title: item for item in result.deliverables}
+
+        for confirmed_title in ("Store Checkout", "Order Confirmation"):
+            self.assertEqual(by_title[confirmed_title].status, "Confirmed", confirmed_title)
+            self.assertFalse(by_title[confirmed_title].requires_confirmation, confirmed_title)
+
+        for unresolved_title in (
+            "Order Confirmation Delivery Channel",
+            "Order Confirmation via Email",
+            "Order Confirmation via SMS",
+            "Order Confirmation Push Notification",
+        ):
+            self.assertEqual(
+                by_title[unresolved_title].status,
+                "Requires Confirmation",
+                unresolved_title,
+            )
+            self.assertTrue(
+                by_title[unresolved_title].requires_confirmation,
+                unresolved_title,
+            )
+
+        self.assertEqual(result.uncovered_confirmed_requirements, [])
+        self.assertIn("Order confirmation", deliverables.DELIVERABLES_SYSTEM_INSTRUCTION)
+
+    def test_unrequested_design_artifacts_require_explicit_confirmation(self):
+        generic_design_request = "Build a website with UI design."
+        generic_design_findings = [
+            _make_finding("Build a website", "Confirmed", "website"),
+            _make_finding("UI design", "Confirmed", "UI design"),
+        ]
+        generic_payload = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "UI Design",
+                        "description": "Create the requested UI design.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "UI design (Confirmed)",
+                    },
+                    {
+                        "title": "UI Design Wireframes",
+                        "description": "Create low-fidelity wireframes for the UI design.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "UI design (Confirmed)",
+                    },
+                    {
+                        "title": "Visual Mockups",
+                        "description": "Produce high-fidelity mockups for key screens.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "UI design (Confirmed)",
+                    },
+                    {
+                        "title": "Clickable Prototypes & Figma",
+                        "description": "Build interactive prototypes in Figma.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "UI design (Confirmed)",
+                    },
+                    {
+                        "title": "Style Guide & User Flows",
+                        "description": "Author a style guide and user flows.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "UI design (Confirmed)",
+                    },
+                ]
+            }
+        )
+
+        generic_res = deliverables.validate_deliverables_response(
+            raw_text=generic_payload,
+            original_request=generic_design_request,
+            findings=generic_design_findings,
+        )
+        by_title = {item.title: item for item in generic_res.deliverables}
+        self.assertEqual(by_title["UI Design"].status, "Confirmed")
+        self.assertFalse(by_title["UI Design"].requires_confirmation)
+
+        for artifact_title in (
+            "UI Design Wireframes",
+            "Visual Mockups",
+            "Clickable Prototypes & Figma",
+            "Style Guide & User Flows",
+        ):
+            self.assertEqual(
+                by_title[artifact_title].status,
+                "Requires Confirmation",
+                artifact_title,
+            )
+            self.assertTrue(by_title[artifact_title].requires_confirmation, artifact_title)
+
+        # Explicit wireframes confirmation authorizes ONLY wireframes, not mockups or Figma.
+        explicit_wireframes_req = "Build UI design with wireframes."
+        explicit_wireframes_findings = [
+            _make_finding("UI design", "Confirmed", "UI design"),
+            _make_finding("Wireframes", "Confirmed", "wireframes"),
+        ]
+        wireframes_payload = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "Wireframes",
+                        "description": "Deliver wireframes for the UI design.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Wireframes (Confirmed), UI design (Confirmed)",
+                    },
+                    {
+                        "title": "Mockups",
+                        "description": "Deliver mockups for the UI design.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Wireframes (Confirmed), UI design (Confirmed)",
+                    },
+                    {
+                        "title": "Figma Prototypes",
+                        "description": "Deliver prototypes in Figma.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "UI design (Confirmed)",
+                    },
+                ]
+            }
+        )
+        explicit_res = deliverables.validate_deliverables_response(
+            raw_text=wireframes_payload,
+            original_request=explicit_wireframes_req,
+            findings=explicit_wireframes_findings,
+        )
+        explicit_by_title = {item.title: item for item in explicit_res.deliverables}
+        self.assertEqual(explicit_by_title["Wireframes"].status, "Confirmed")
+        self.assertFalse(explicit_by_title["Wireframes"].requires_confirmation)
+        for unrequested in ("Mockups", "Figma Prototypes"):
+            self.assertEqual(
+                explicit_by_title[unrequested].status,
+                "Requires Confirmation",
+                unrequested,
+            )
+            self.assertTrue(explicit_by_title[unrequested].requires_confirmation, unrequested)
+
+    def test_duplicate_word_cleanup_preserves_original_request_quotes_and_based_on(self):
+        request = "Build a check check portal with step step onboarding and alerts."
+        findings = [
+            _make_finding("Check check portal", "Confirmed", "check check portal"),
+            _make_finding("Step step onboarding", "Confirmed", "step step onboarding"),
+            _make_finding("Alert delivery", "Confirmed", "alerts"),
+        ]
+        raw_payload = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "Alert Notification Notification",
+                        "description": (
+                            "Provide the alert notification notification capability for the "
+                            "check check portal."
+                        ),
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Alert delivery (Confirmed)",
+                    },
+                    {
+                        "title": "Alert Notification",
+                        "description": "Duplicate after cleanup should deduplicate cleanly.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Alert delivery (Confirmed)",
+                    },
+                    {
+                        "title": "Check Check Portal Portal",
+                        "description": "Implement the check check portal and step step onboarding.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Check check portal (Confirmed), Step step onboarding (Confirmed)",
+                    },
+                ]
+            }
+        )
+
+        res = deliverables.validate_deliverables_response(
+            raw_text=raw_payload,
+            original_request=request,
+            findings=findings,
+        )
+        self.assertEqual(res.project_request, request)
+        self.assertEqual(len(res.deliverables), 2)
+
+        first = res.deliverables[0]
+        self.assertEqual(first.title, "Alert Notification")
+        self.assertEqual(
+            first.description,
+            "Provide the alert notification capability for the check check portal.",
+        )
+        self.assertEqual(first.based_on, "Alert delivery (Confirmed)")
+
+        second = res.deliverables[1]
+        self.assertEqual(second.title, "Check Check Portal")
+        self.assertEqual(
+            second.description,
+            "Implement the check check portal and step step onboarding.",
+        )
+        self.assertEqual(
+            second.based_on,
+            "Check check portal (Confirmed), Step step onboarding (Confirmed)",
+        )
+
+    def test_confirmed_finding_only_in_requires_confirmation_not_marked_covered_and_never_synthesized(self):
+        request = "Build an order portal with order confirmation."
+        findings = [
+            _make_finding("Order portal", "Confirmed", "order portal"),
+            _make_finding("Order confirmation", "Confirmed", "order confirmation"),
+            _make_finding("Order confirmation delivery channel", "Missing", None),
+        ]
+        # Gemini combined Confirmed "Order confirmation" with unconfirmed email channel
+        # and emitted no standalone Confirmed "Order Confirmation" deliverable.
+        combined_only_payload = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "Order Portal Core",
+                        "description": "Build the order portal.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Order portal (Confirmed)",
+                    },
+                    {
+                        "title": "Order Confirmation via Email",
+                        "description": "Send order confirmation by email.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Order confirmation (Confirmed)",
+                    },
+                ]
+            }
+        )
+
+        res = deliverables.validate_deliverables_response(
+            raw_text=combined_only_payload,
+            original_request=request,
+            findings=findings,
+        )
+        # Never synthesize a 3rd fake Confirmed deliverable.
+        self.assertEqual(len(res.deliverables), 2)
+        self.assertEqual(res.deliverables[1].status, "Requires Confirmation")
+        self.assertTrue(res.deliverables[1].requires_confirmation)
+        # Confirmed capability must not be silently marked covered.
+        self.assertEqual(res.uncovered_confirmed_requirements, ["Order confirmation"])
+        self.assertEqual(res.downgraded_confirmed_requirements, ["Order confirmation"])
+
+        # Confirmed security requirement covered ONLY by a Requires Confirmation deliverable is rejected.
+        sec_request = "Build an admin portal with RBAC."
+        sec_findings = [
+            _make_finding("Admin portal", "Confirmed", "admin portal"),
+            _make_finding("Role-based access control (RBAC)", "Confirmed", "RBAC"),
+        ]
+        downgraded_sec_payload = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "Admin Portal Core",
+                        "description": "Build the admin portal.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Admin portal (Confirmed)",
+                    },
+                    {
+                        "title": "RBAC & Backend Hosting",
+                        "description": "Configure RBAC permissions with cloud hosting.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Role-based access control (RBAC) (Confirmed)",
+                    },
+                ]
+            }
+        )
+        with self.assertRaises(deliverables.DeliverablesValidationError) as exc_ctx:
+            deliverables.validate_deliverables_response(
+                raw_text=downgraded_sec_payload,
+                original_request=sec_request,
+                findings=sec_findings,
+            )
+        self.assertIn("Role-based access control (RBAC)", str(exc_ctx.exception))
+
+    def test_duplicate_word_cleanup_preserves_legitimate_had_had_and_that_that(self):
+        request = "Build a client portal with order alerts and check-in support."
+        findings = [
+            _make_finding("Client portal", "Confirmed", "client portal"),
+            _make_finding("Order alerts", "Confirmed", "order alerts"),
+        ]
+        raw_payload = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "Order Alerts Notification Notification",
+                        "description": (
+                            "Ensure that that client receives notification notification updates "
+                            "and confirm if the account had had prior confirmation confirmation "
+                            "before check check-in."
+                        ),
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Order alerts (Confirmed) — notification notification",
+                    },
+                    {
+                        "title": "Client Portal",
+                        "description": (
+                            "Build the client portal and verify that that's configured cleanly."
+                        ),
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Client portal (Confirmed)",
+                    },
+                ]
+            }
+        )
+
+        res = deliverables.validate_deliverables_response(
+            raw_text=raw_payload,
+            original_request=request,
+            findings=findings,
+        )
+        self.assertEqual(res.project_request, request)
+        first = res.deliverables[0]
+        self.assertEqual(first.title, "Order Alerts Notification")
+        self.assertEqual(
+            first.description,
+            "Ensure that that client receives notification updates "
+            "and confirm if the account had had prior confirmation "
+            "before check check-in.",
+        )
+        # Exact based_on reference is preserved verbatim.
+        self.assertEqual(first.based_on, "Order alerts (Confirmed) — notification notification")
+
+        second = res.deliverables[1]
+        self.assertEqual(
+            second.description,
+            "Build the client portal and verify that that's configured cleanly.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
