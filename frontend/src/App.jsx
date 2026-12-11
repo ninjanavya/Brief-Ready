@@ -8,7 +8,9 @@ import { buildFinalBrief } from './utils/buildFinalBrief.js'
 
 const CLASSIFICATION_ORDER = ['Confirmed', 'Unclear', 'Missing']
 const MAX_PROJECT_REQUEST_LENGTH = 10000
-const HEALTH_CHECK_TIMEOUT_MS = 10000
+const HEALTH_CHECK_TIMEOUT_MS = 15000
+const HEALTH_CHECK_MAX_ATTEMPTS = 4
+const HEALTH_CHECK_RETRY_DELAYS_MS = [1500, 3000, 5000]
 const API_REQUEST_TIMEOUT_MS = 100000
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '')
   .trim()
@@ -99,37 +101,89 @@ function App() {
   const deliverablesRequestRef = useRef(0)
 
   useEffect(() => {
-    const controller = new AbortController()
-    let timedOut = false
-    const timeoutId = setTimeout(() => {
-      timedOut = true
-      controller.abort()
-    }, HEALTH_CHECK_TIMEOUT_MS)
+    let isUnmounted = false
+    let activeController = null
+    let attemptTimeoutId = null
+    let retryDelayId = null
+
+    function waitForRetry(delayMs) {
+      return new Promise((resolve) => {
+        retryDelayId = setTimeout(() => {
+          retryDelayId = null
+          resolve()
+        }, delayMs)
+      })
+    }
 
     async function checkHealth() {
-      try {
-        const response = await fetch(buildApiUrl('/api/health'), {
-          signal: controller.signal,
-        })
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}`)
+      for (let attempt = 1; attempt <= HEALTH_CHECK_MAX_ATTEMPTS; attempt += 1) {
+        if (isUnmounted) {
+          return
         }
-        const data = await response.json()
-        setBackendStatus(data?.status === 'ok' ? 'connected' : 'disconnected')
-      } catch (err) {
-        if (err.name !== 'AbortError' || timedOut) {
-          setBackendStatus('disconnected')
+
+        const controller = new AbortController()
+        activeController = controller
+        let timedOut = false
+        attemptTimeoutId = setTimeout(() => {
+          timedOut = true
+          controller.abort()
+        }, HEALTH_CHECK_TIMEOUT_MS)
+
+        try {
+          const response = await fetch(buildApiUrl('/api/health'), {
+            signal: controller.signal,
+          })
+          if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`)
+          }
+          const data = await response.json()
+          if (data?.status !== 'ok') {
+            throw new Error('Unexpected health check status.')
+          }
+          if (!isUnmounted) {
+            setBackendStatus('connected')
+          }
+          return
+        } catch (err) {
+          if (isUnmounted || (err?.name === 'AbortError' && !timedOut)) {
+            return
+          }
+          if (attempt === HEALTH_CHECK_MAX_ATTEMPTS) {
+            setBackendStatus((prev) =>
+              prev === 'connected' ? prev : 'disconnected',
+            )
+            return
+          }
+        } finally {
+          if (attemptTimeoutId !== null) {
+            clearTimeout(attemptTimeoutId)
+            attemptTimeoutId = null
+          }
+          if (activeController === controller) {
+            activeController = null
+          }
         }
-      } finally {
-        clearTimeout(timeoutId)
+
+        const delayMs =
+          HEALTH_CHECK_RETRY_DELAYS_MS[attempt - 1] ??
+          HEALTH_CHECK_RETRY_DELAYS_MS[HEALTH_CHECK_RETRY_DELAYS_MS.length - 1]
+        await waitForRetry(delayMs)
       }
     }
 
     checkHealth()
 
     return () => {
-      clearTimeout(timeoutId)
-      controller.abort()
+      isUnmounted = true
+      if (attemptTimeoutId !== null) {
+        clearTimeout(attemptTimeoutId)
+        attemptTimeoutId = null
+      }
+      if (retryDelayId !== null) {
+        clearTimeout(retryDelayId)
+        retryDelayId = null
+      }
+      activeController?.abort()
     }
   }, [])
 
@@ -167,6 +221,7 @@ function App() {
       }
 
       setAnalysis(data)
+      setBackendStatus('connected')
     } catch (err) {
       if (analysisEpochRef.current === activeAnalysisId) {
         setError(err.message || 'Failed to analyze project request.')
@@ -236,6 +291,7 @@ function App() {
       }
 
       setClarifications(data)
+      setBackendStatus('connected')
     } catch (err) {
       if (
         analysisEpochRef.current === activeAnalysisId &&
@@ -286,6 +342,7 @@ function App() {
       }
 
       setDeliverables(data)
+      setBackendStatus('connected')
     } catch (err) {
       if (
         analysisEpochRef.current === activeAnalysisId &&
