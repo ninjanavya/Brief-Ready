@@ -260,7 +260,10 @@ class ProductionSafetyLimitsTests(unittest.TestCase):
             for i in range(analysis.MAX_FINDINGS_INPUT + 1)
         ]
         with self.assertRaises(ValidationError):
-            clarifications.ClarificationsRequest(findings=too_many)
+            clarifications.ClarificationsRequest(
+                project_request="Build site",
+                findings=too_many,
+            )
         with self.assertRaises(ValidationError):
             deliverables.DeliverablesRequest(
                 project_request="Build site",
@@ -299,7 +302,10 @@ class RequirementFindingValidationTests(unittest.TestCase):
         self.assertEqual(len(max_finding.supporting_quote), 2000)
         self.assertEqual(len(max_finding.explanation), 1000)
 
-        clarif_req = clarifications.ClarificationsRequest(findings=[max_finding])
+        clarif_req = clarifications.ClarificationsRequest(
+            project_request="q" * 2000,
+            findings=[max_finding],
+        )
         deliv_req = deliverables.DeliverablesRequest(
             project_request="q" * 2000,
             findings=[max_finding],
@@ -331,7 +337,10 @@ class RequirementFindingValidationTests(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     analysis.RequirementFinding(**payload)
                 with self.assertRaises(ValidationError):
-                    clarifications.ClarificationsRequest(findings=[payload])
+                    clarifications.ClarificationsRequest(
+                        project_request="Build portfolio",
+                        findings=[payload],
+                    )
                 with self.assertRaises(ValidationError):
                     deliverables.DeliverablesRequest(
                         project_request="Build portfolio",
@@ -360,6 +369,7 @@ class RequirementFindingValidationTests(unittest.TestCase):
             )
         with self.assertRaises(ValidationError):
             clarifications.ClarificationsRequest(
+                project_request="Build portfolio",
                 findings=[
                     {
                         "requirement": "   ",
@@ -367,7 +377,7 @@ class RequirementFindingValidationTests(unittest.TestCase):
                         "supporting_quote": None,
                         "explanation": "Valid.",
                     }
-                ]
+                ],
             )
 
     def test_missing_finding_accepts_null_quote_and_validator_rejects_non_null(self):
@@ -379,7 +389,10 @@ class RequirementFindingValidationTests(unittest.TestCase):
         )
         self.assertIsNone(missing.supporting_quote)
 
-        clarif_req = clarifications.ClarificationsRequest(findings=[missing])
+        clarif_req = clarifications.ClarificationsRequest(
+            project_request="Build a website",
+            findings=[missing],
+        )
         deliv_req = deliverables.DeliverablesRequest(
             project_request="Build a website",
             findings=[missing],
@@ -410,6 +423,435 @@ class RequirementFindingValidationTests(unittest.TestCase):
                 original_request="Build a website",
             )
 
+    def test_unverified_cannot_be_confirmed_and_whitespace_or_null_quotes_rejected(self):
+        with self.assertRaises(ValidationError):
+            analysis.RequirementFinding(
+                requirement="Admin dashboard",
+                classification="Confirmed",
+                supporting_quote=None,
+                explanation="Unverified cannot be Confirmed.",
+                evidence_status="unverified",
+            )
+
+        with self.assertRaises(ValidationError):
+            analysis.RequirementFinding(
+                requirement="Admin dashboard",
+                classification="Confirmed",
+                supporting_quote="admin dashboard",
+                explanation="Unverified cannot retain quote or be Confirmed.",
+                evidence_status="unverified",
+            )
+
+        with self.assertRaises(ValidationError):
+            analysis.RequirementFinding(
+                requirement="Admin dashboard",
+                classification="Unclear",
+                supporting_quote="bad quote",
+                explanation="Unverified must clear supporting_quote.",
+                evidence_status="unverified",
+            )
+
+        for classification in ("Confirmed", "Unclear"):
+            for bad_quote in (None, "", "   \t\n "):
+                with self.subTest(classification=classification, bad_quote=bad_quote):
+                    with self.assertRaises(ValidationError):
+                        analysis.RequirementFinding(
+                            requirement="Website",
+                            classification=classification,
+                            supporting_quote=bad_quote,
+                            explanation="Verified findings require non-whitespace quote.",
+                        )
+
+        with self.assertRaises(ValidationError):
+            analysis.RequirementFinding(
+                requirement="Budget",
+                classification="Missing",
+                supporting_quote="website",
+                explanation="Missing must have null quote.",
+            )
+
+        ai_rate_limiter.reset()
+        self.addCleanup(ai_rate_limiter.reset)
+        client = TestClient(main.app)
+
+        for endpoint in ("/api/clarifications", "/api/deliverables"):
+            with self.subTest(endpoint=endpoint):
+                bad_unverified_resp = client.post(
+                    endpoint,
+                    json={
+                        "project_request": "Build a website",
+                        "findings": [
+                            {
+                                "requirement": "Admin portal",
+                                "classification": "Confirmed",
+                                "supporting_quote": None,
+                                "explanation": "Unverified.",
+                                "evidence_status": "unverified",
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(bad_unverified_resp.status_code, 422)
+
+                bad_whitespace_resp = client.post(
+                    endpoint,
+                    json={
+                        "project_request": "Build a website",
+                        "findings": [
+                            {
+                                "requirement": "Website",
+                                "classification": "Confirmed",
+                                "supporting_quote": "   ",
+                                "explanation": "Whitespace quote.",
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(bad_whitespace_resp.status_code, 422)
+
+                bad_missing_resp = client.post(
+                    endpoint,
+                    json={
+                        "project_request": "Build a website",
+                        "findings": [
+                            {
+                                "requirement": "Budget",
+                                "classification": "Missing",
+                                "supporting_quote": "website",
+                                "explanation": "Missing with quote.",
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(bad_missing_resp.status_code, 422)
+
+    def test_unverified_findings_excluded_from_clarifications_and_deliverables(self):
+        confirmed = analysis.RequirementFinding(
+            requirement="Portfolio website",
+            classification="Confirmed",
+            supporting_quote="portfolio website",
+            explanation="Explicitly stated.",
+        )
+        verified_unclear = analysis.RequirementFinding(
+            requirement="Modern aesthetic",
+            classification="Unclear",
+            supporting_quote="modern",
+            explanation="Subjective styling.",
+        )
+        unverified = analysis.RequirementFinding(
+            requirement="Invented loyalty portal",
+            classification="Unclear",
+            supporting_quote=None,
+            explanation="Marked Unclear (unverified); manual verification is required.",
+            evidence_status="unverified",
+        )
+
+        # Clarifications: only-unverified skips Gemini and returns empty questions.
+        with patch.object(clarifications, "generate_structured_json") as mock_clarif_only:
+            only_unverified_clarif = clarifications.generate_clarifications(
+                clarifications.ClarificationsRequest(
+                    project_request="Build a modern portfolio website.",
+                    findings=[confirmed, unverified],
+                )
+            )
+        self.assertEqual(mock_clarif_only.call_count, 0)
+        self.assertEqual(only_unverified_clarif.questions, [])
+
+        # Clarifications: mixed verified + unverified excludes unverified from prompt & validation.
+        clarif_json = json.dumps(
+            {
+                "questions": [
+                    {
+                        "question": "What visual style defines modern for your site?",
+                        "target_requirement": "Modern aesthetic",
+                        "classification": "Unclear",
+                        "priority": "Medium",
+                        "reason": "Clarifies design scope.",
+                    }
+                ]
+            }
+        )
+        with patch.object(
+            clarifications,
+            "generate_structured_json",
+            return_value=(clarif_json, "gemini-2.5-flash"),
+        ) as mock_clarif_mixed:
+            mixed_clarif = clarifications.generate_clarifications(
+                clarifications.ClarificationsRequest(
+                    project_request="Build a modern portfolio website.",
+                    findings=[confirmed, verified_unclear, unverified],
+                )
+            )
+        self.assertEqual(len(mixed_clarif.questions), 1)
+        clarif_prompt = mock_clarif_mixed.call_args.kwargs["prompt"]
+        self.assertNotIn("Invented loyalty portal", clarif_prompt)
+        self.assertIn("Modern aesthetic", clarif_prompt)
+
+        bad_clarif_target = json.dumps(
+            {
+                "questions": [
+                    {
+                        "question": "Do you need the invented loyalty portal?",
+                        "target_requirement": "Invented loyalty portal",
+                        "classification": "Unclear",
+                        "priority": "Low",
+                        "reason": "Should be rejected.",
+                    }
+                ]
+            }
+        )
+        with self.assertRaises(clarifications.ClarificationValidationError):
+            clarifications.validate_clarifications_response(
+                raw_text=bad_clarif_target,
+                actionable_findings=[verified_unclear, unverified],
+            )
+
+        # Deliverables: only-unverified skips Gemini and returns empty deliverables.
+        with patch.object(deliverables, "generate_structured_json") as mock_deliv_only:
+            only_unverified_deliv = deliverables.generate_deliverables(
+                deliverables.DeliverablesRequest(
+                    project_request="Build a modern portfolio website.",
+                    findings=[unverified],
+                )
+            )
+        self.assertEqual(mock_deliv_only.call_count, 0)
+        self.assertEqual(only_unverified_deliv.deliverables, [])
+
+        # Deliverables: mixed excludes unverified from prompt and validator.
+        deliv_json = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "Portfolio Website Core Build",
+                        "description": "Build the portfolio website.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Portfolio website (Confirmed)",
+                    },
+                    {
+                        "title": "Invented Loyalty Portal",
+                        "description": "Build loyalty portal.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Invented loyalty portal",
+                    },
+                ]
+            }
+        )
+        with patch.object(
+            deliverables,
+            "generate_structured_json",
+            return_value=(deliv_json, "gemini-2.5-flash"),
+        ) as mock_deliv_mixed:
+            deliv_res = deliverables.generate_deliverables(
+                deliverables.DeliverablesRequest(
+                    project_request="Build a modern portfolio website.",
+                    findings=[confirmed, verified_unclear, unverified],
+                )
+            )
+        deliv_prompt = mock_deliv_mixed.call_args.kwargs["prompt"]
+        self.assertNotIn("Invented loyalty portal", deliv_prompt)
+        self.assertIn("Portfolio website", deliv_prompt)
+        self.assertEqual(deliv_res.deliverables[0].status, "Confirmed")
+        self.assertEqual(deliv_res.deliverables[1].status, "Requires Confirmation")
+        self.assertTrue(deliv_res.deliverables[1].requires_confirmation)
+
+    def test_clarifications_and_deliverables_require_exact_quotes_and_non_whitespace_request(self):
+        ai_rate_limiter.reset()
+        self.addCleanup(ai_rate_limiter.reset)
+        client = TestClient(main.app)
+
+        request_text = "Build a modern portfolio website."
+        valid_findings = [
+            {
+                "requirement": "Portfolio website",
+                "classification": "Confirmed",
+                "supporting_quote": "portfolio website",
+                "explanation": "Explicitly requested.",
+            },
+            {
+                "requirement": "Modern styling",
+                "classification": "Unclear",
+                "supporting_quote": "modern",
+                "explanation": "Subjective aesthetic term.",
+            },
+            {
+                "requirement": "Budget",
+                "classification": "Missing",
+                "supporting_quote": None,
+                "explanation": "Not provided.",
+            },
+            {
+                "requirement": "Unverified extra",
+                "classification": "Unclear",
+                "supporting_quote": None,
+                "explanation": "Marked Unclear (unverified); manual verification is required.",
+                "evidence_status": "unverified",
+            },
+        ]
+
+        clarif_ok_json = json.dumps(
+            {
+                "questions": [
+                    {
+                        "question": "What visual examples match your idea of modern?",
+                        "target_requirement": "Modern styling",
+                        "classification": "Unclear",
+                        "priority": "Medium",
+                        "reason": "Clarifies styling scope.",
+                    }
+                ]
+            }
+        )
+        deliv_ok_json = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "Portfolio Website Core Build",
+                        "description": "Build the portfolio website.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Portfolio website (Confirmed)",
+                    }
+                ]
+            }
+        )
+
+        with patch.object(
+            clarifications,
+            "generate_structured_json",
+            return_value=(clarif_ok_json, "gemini-2.5-flash"),
+        ) as mock_clarif:
+            ok_clarif = client.post(
+                "/api/clarifications",
+                json={"project_request": request_text, "findings": valid_findings},
+            )
+        self.assertEqual(ok_clarif.status_code, 200)
+        self.assertEqual(mock_clarif.call_count, 1)
+
+        with patch.object(
+            deliverables,
+            "generate_structured_json",
+            return_value=(deliv_ok_json, "gemini-2.5-flash"),
+        ) as mock_deliv:
+            ok_deliv = client.post(
+                "/api/deliverables",
+                json={"project_request": request_text, "findings": valid_findings},
+            )
+        self.assertEqual(ok_deliv.status_code, 200)
+        self.assertEqual(mock_deliv.call_count, 1)
+
+        invalid_quote_cases = [
+            (
+                "fabricated_confirmed_quote",
+                {
+                    "project_request": request_text,
+                    "findings": [
+                        {
+                            "requirement": "PostgreSQL database",
+                            "classification": "Confirmed",
+                            "supporting_quote": "use PostgreSQL",
+                            "explanation": "Fabricated quote.",
+                        }
+                    ],
+                },
+            ),
+            (
+                "fabricated_unclear_quote",
+                {
+                    "project_request": request_text,
+                    "findings": [
+                        {
+                            "requirement": "Fast performance",
+                            "classification": "Unclear",
+                            "supporting_quote": "super fast",
+                            "explanation": "Fabricated quote.",
+                        }
+                    ],
+                },
+            ),
+            (
+                "case_mismatch_confirmed_quote",
+                {
+                    "project_request": request_text,
+                    "findings": [
+                        {
+                            "requirement": "Portfolio website",
+                            "classification": "Confirmed",
+                            "supporting_quote": "Portfolio website",
+                            "explanation": "Case mismatch.",
+                        }
+                    ],
+                },
+            ),
+            (
+                "case_mismatch_unclear_quote",
+                {
+                    "project_request": request_text,
+                    "findings": [
+                        {
+                            "requirement": "Modern styling",
+                            "classification": "Unclear",
+                            "supporting_quote": "Modern",
+                            "explanation": "Case mismatch.",
+                        }
+                    ],
+                },
+            ),
+            (
+                "missing_project_request",
+                {
+                    "findings": [
+                        {
+                            "requirement": "Budget",
+                            "classification": "Missing",
+                            "supporting_quote": None,
+                            "explanation": "Missing.",
+                        }
+                    ],
+                },
+            ),
+            (
+                "empty_project_request",
+                {
+                    "project_request": "",
+                    "findings": [
+                        {
+                            "requirement": "Budget",
+                            "classification": "Missing",
+                            "supporting_quote": None,
+                            "explanation": "Missing.",
+                        }
+                    ],
+                },
+            ),
+            (
+                "whitespace_project_request",
+                {
+                    "project_request": "   \t\n ",
+                    "findings": [
+                        {
+                            "requirement": "Budget",
+                            "classification": "Missing",
+                            "supporting_quote": None,
+                            "explanation": "Missing.",
+                        }
+                    ],
+                },
+            ),
+        ]
+
+        with patch.object(clarifications, "generate_structured_json") as mock_clarif_bad, \
+             patch.object(deliverables, "generate_structured_json") as mock_deliv_bad:
+            for endpoint in ("/api/clarifications", "/api/deliverables"):
+                ai_rate_limiter.reset()
+                for case_name, payload in invalid_quote_cases:
+                    with self.subTest(endpoint=endpoint, case=case_name):
+                        resp = client.post(endpoint, json=payload)
+                        self.assertEqual(resp.status_code, 422)
+            self.assertEqual(mock_clarif_bad.call_count, 0)
+            self.assertEqual(mock_deliv_bad.call_count, 0)
+
 
 class GeminiResilienceAndErrorMappingTests(unittest.TestCase):
     """Verify SDK timeout config, retry policy, transport failures, and safe HTTP errors."""
@@ -420,7 +862,7 @@ class GeminiResilienceAndErrorMappingTests(unittest.TestCase):
             with patch.object(gemini_client.genai, "Client") as mock_client_cls:
                 gemini_client.get_gemini_client()
         kwargs = mock_client_cls.call_args.kwargs
-        self.assertEqual(kwargs["http_options"].timeout, 30_000)
+        self.assertEqual(kwargs["http_options"].timeout, 25_000)
 
         with patch.dict(
             os.environ,
@@ -445,11 +887,12 @@ class GeminiResilienceAndErrorMappingTests(unittest.TestCase):
         fake_client = MagicMock()
         fake_client.models.generate_content.side_effect = [err_503, err_429, ok_resp]
         with patch.object(gemini_client, "get_gemini_client", return_value=fake_client), \
+             patch.object(gemini_client.random, "uniform", return_value=1.0), \
              patch.object(gemini_client.time, "sleep") as mock_sleep:
             text, _ = gemini_client.generate_text("hello")
         self.assertEqual(text, "ok")
         self.assertEqual(fake_client.models.generate_content.call_count, 3)
-        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [0.5, 1.0])
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0, 1.0])
 
         perm_err = ClientError(
             401,
@@ -465,6 +908,99 @@ class GeminiResilienceAndErrorMappingTests(unittest.TestCase):
         self.assertEqual(mock_sleep.call_count, 0)
         self.assertNotIn("raw-sdk-msg", str(ctx.exception))
 
+    def test_503_unavailable_retries_use_bounded_exponential_backoff_with_jitter(self):
+        err_503 = ServerError(
+            503,
+            {"error": {"code": 503, "status": "UNAVAILABLE", "message": "internal-503-detail"}},
+        )
+        ok_resp = SimpleNamespace(text="recovered")
+
+        # 503/UNAVAILABLE recovers across up to 4 jittered retries (5 total attempts).
+        recovery_client = MagicMock()
+        recovery_client.models.generate_content.side_effect = [
+            err_503,
+            err_503,
+            err_503,
+            err_503,
+            ok_resp,
+        ]
+        with patch.object(gemini_client, "get_gemini_client", return_value=recovery_client), \
+             patch.object(
+                 gemini_client.random,
+                 "uniform",
+                 side_effect=[0.8, 1.1, 0.9, 1.2],
+             ) as mock_uniform, \
+             patch.object(gemini_client.time, "sleep") as mock_sleep:
+            text, _ = gemini_client.generate_text("hello")
+        self.assertEqual(text, "recovered")
+        self.assertEqual(recovery_client.models.generate_content.call_count, 5)
+        self.assertEqual(mock_uniform.call_count, 4)
+        sleeps = [c.args[0] for c in mock_sleep.call_args_list]
+        self.assertEqual(sleeps, [0.8, 2.2, 3.6, 5.4])
+        self.assertLessEqual(sum(sleeps), gemini_client.MAX_UNAVAILABLE_TOTAL_SLEEP_SECONDS)
+
+        # Persistent 503 stops after bounded retries and raises a safe GeminiServiceError.
+        exhausted_client = MagicMock()
+        exhausted_client.models.generate_content.side_effect = [err_503] * 8
+        with patch.object(gemini_client, "get_gemini_client", return_value=exhausted_client), \
+             patch.object(gemini_client.random, "uniform", return_value=1.25), \
+             patch.object(gemini_client.time, "sleep") as mock_sleep:
+            with self.assertRaises(gemini_client.GeminiServiceError) as ctx:
+                gemini_client.generate_text("hello")
+        self.assertEqual(exhausted_client.models.generate_content.call_count, 5)
+        self.assertEqual(mock_sleep.call_count, 4)
+        self.assertLessEqual(
+            sum(c.args[0] for c in mock_sleep.call_args_list),
+            gemini_client.MAX_UNAVAILABLE_TOTAL_SLEEP_SECONDS,
+        )
+        self.assertIn("temporarily unavailable", str(ctx.exception).lower())
+        self.assertNotIn("internal-503-detail", str(ctx.exception))
+
+        # Wall-time budget stops slow 503 retries cleanly well before Cloudflare/frontend timeout.
+        wall_client = MagicMock()
+        wall_client.models.generate_content.side_effect = [err_503] * 5
+        with patch.object(gemini_client, "get_gemini_client", return_value=wall_client), \
+             patch.object(gemini_client.random, "uniform", return_value=1.0), \
+             patch.object(
+                 gemini_client.time,
+                 "monotonic",
+                 side_effect=[0.0, 26.0, 56.0],
+             ), \
+             patch.object(gemini_client.time, "sleep") as mock_sleep:
+            with self.assertRaises(gemini_client.GeminiServiceError) as wall_ctx:
+                gemini_client.generate_text("hello")
+        self.assertEqual(wall_client.models.generate_content.call_count, 2)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.0])
+        self.assertIn("temporarily unavailable", str(wall_ctx.exception).lower())
+
+        # 429 and 403 error policies remain bounded/preserved.
+        err_429 = ClientError(
+            429,
+            {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "raw-429"}},
+        )
+        client_429 = MagicMock()
+        client_429.models.generate_content.side_effect = [err_429, err_429, err_429, ok_resp]
+        with patch.object(gemini_client, "get_gemini_client", return_value=client_429), \
+             patch.object(gemini_client.time, "sleep") as mock_sleep:
+            with self.assertRaises(gemini_client.GeminiServiceError):
+                gemini_client.generate_text("hello")
+        self.assertEqual(client_429.models.generate_content.call_count, 3)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [0.5, 1.0])
+
+        err_403 = ClientError(
+            403,
+            {"error": {"code": 403, "status": "PERMISSION_DENIED", "message": "secret-key-error"}},
+        )
+        client_403 = MagicMock()
+        client_403.models.generate_content.side_effect = [err_403]
+        with patch.object(gemini_client, "get_gemini_client", return_value=client_403), \
+             patch.object(gemini_client.time, "sleep") as mock_sleep:
+            with self.assertRaises(gemini_client.GeminiServiceError) as err_403_ctx:
+                gemini_client.generate_text("hello")
+        self.assertEqual(client_403.models.generate_content.call_count, 1)
+        self.assertEqual(mock_sleep.call_count, 0)
+        self.assertNotIn("secret-key-error", str(err_403_ctx.exception))
+
     def test_timeout_retries_then_raises_safe_timeout_error_mapped_to_504(self):
         fake_client = MagicMock()
         fake_client.models.generate_content.side_effect = [
@@ -476,8 +1012,8 @@ class GeminiResilienceAndErrorMappingTests(unittest.TestCase):
              patch.object(gemini_client.time, "sleep") as mock_sleep:
             with self.assertRaises(gemini_client.GeminiTimeoutError) as ctx:
                 gemini_client.generate_text("hello")
-        self.assertEqual(fake_client.models.generate_content.call_count, 3)
-        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [0.5, 1.0])
+        self.assertEqual(fake_client.models.generate_content.call_count, 2)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [0.5])
         self.assertNotIn("internal.host", str(ctx.exception))
 
         with patch.object(
@@ -617,7 +1153,7 @@ class GeminiResilienceAndErrorMappingTests(unittest.TestCase):
                 "/api/clarifications",
                 "generate_clarifications",
                 {
-                    "project_request": "Build a portfolio site",
+                    "project_request": "Build a modern portfolio site",
                     "findings": [
                         {
                             "requirement": "Design style",

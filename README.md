@@ -99,7 +99,7 @@ Run the backend and frontend in two separate terminals from the repository root 
    GEMINI_API_KEY=your_actual_gemini_api_key
    GEMINI_MODEL=gemini-2.5-flash
    ```
-   - `GEMINI_API_KEY` is required for Gemini endpoints (`POST /api/analyze`, `POST /api/clarifications`, `POST /api/deliverables`, `POST /api/gemini/generate`).
+   - `GEMINI_API_KEY` is required for Gemini endpoints (`POST /api/analyze`, `POST /api/clarifications`, `POST /api/deliverables`).
    - `GEMINI_MODEL` is optional and defaults to `gemini-2.5-flash` if omitted.
    - **Keep secrets safe:** `backend/.env` is ignored by the root `.gitignore` (`.env`). Never commit `backend/.env` or paste real keys into source files, `README.md`, or client-side frontend code.
 
@@ -149,14 +149,13 @@ npm run build
 | `GET` | `/health` | Basic service health check (`{"status": "ok"}`). |
 | `GET` | `/api/health` | Frontend-proxied health check (`{"status": "ok"}`). |
 | `GET` | `/api/gemini/health` | Reports whether `GEMINI_API_KEY` is configured (`configured` / `unconfigured`) and the active default model, without exposing the key. |
-| `POST` | `/api/gemini/generate` | General Gemini text generation endpoint (`prompt`, optional `model`). |
 | `POST` | `/api/analyze` | Extracts `Confirmed`, `Unclear`, and `Missing` requirements from `project_request`, preserving the request verbatim and validating exact supporting quotes. |
 | `POST` | `/api/clarifications` | Generates up to 8 prioritized clarification questions grounded only in `Unclear` and `Missing` findings. |
 | `POST` | `/api/deliverables` | Generates a deduplicated deliverables checklist from `project_request` and `findings`, flagging uncertain items as `Requires Confirmation`. |
 
 ## Current Limitations
 
-- **Local development only:** The application runs locally using Vite's dev proxy (`127.0.0.1:5173` → `127.0.0.1:8000`) and is not configured or deployed as a public web service.
+- **Deployment architecture & cold starts:** Configured for deployment with the React frontend hosted on Vercel (`https://brief-ready-lovat.vercel.app`, configured via `VITE_API_BASE_URL`) and the FastAPI backend hosted on Render (`https://brief-ready-phzr.onrender.com`, configured via `render.yaml` with `CORS_ORIGINS`). Local development uses Vite's dev proxy (`127.0.0.1:5173` → `127.0.0.1:8000`). On free-tier Render instances, initial requests after idle spin-down can experience cold-start delays.
 - **No persistence or accounts:** All analysis results, clarification questions, deliverables, and brief edits live in browser memory and are lost on page refresh. There is no database, history, or user authentication.
 - **Clipboard-only export:** The final brief can be edited and copied to the clipboard (`Copy Brief`); PDF, Markdown, or document file downloads are not implemented.
 - **External Gemini API dependency:** Analysis, clarifications, and deliverables require internet access and a valid `GEMINI_API_KEY`. Transient upstream Gemini capacity errors (such as `503 UNAVAILABLE`) or validation errors surface as `502` responses in the UI and require retrying.

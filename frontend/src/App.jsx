@@ -1,79 +1,26 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import ClarificationsSection from './components/ClarificationsSection.jsx'
 import ConfirmDiscardDialog from './components/ConfirmDiscardDialog.jsx'
 import DeliverablesSection from './components/DeliverablesSection.jsx'
 import FinalBriefSection from './components/FinalBriefSection.jsx'
 import FindingsGroup from './components/FindingsGroup.jsx'
 import { buildFinalBrief } from './utils/buildFinalBrief.js'
+import {
+  HEALTH_CHECK_MAX_ATTEMPTS,
+  HEALTH_CHECK_RETRY_DELAYS_MS,
+  HEALTH_CHECK_TIMEOUT_MS,
+  normalizeApiBaseUrl,
+  postJsonWithHealthRecovery,
+  probeBackendHealthOnce,
+} from './utils/apiClient.js'
+import {
+  buildHighlightedSegments,
+  resolveNextSelectedFinding,
+} from './utils/highlightQuote.js'
 
 const CLASSIFICATION_ORDER = ['Confirmed', 'Unclear', 'Missing']
 const MAX_PROJECT_REQUEST_LENGTH = 10000
-const HEALTH_CHECK_TIMEOUT_MS = 15000
-const HEALTH_CHECK_MAX_ATTEMPTS = 4
-const HEALTH_CHECK_RETRY_DELAYS_MS = [1500, 3000, 5000]
-const API_REQUEST_TIMEOUT_MS = 100000
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '')
-  .trim()
-  .replace(/\/+$/, '')
-
-function buildApiUrl(path) {
-  return `${API_BASE_URL}${path}`
-}
-
-function formatErrorMessage(data, status) {
-  if (typeof data?.detail === 'string' && data.detail.trim()) {
-    return data.detail
-  }
-  if (Array.isArray(data?.detail) && data.detail.length > 0) {
-    return data.detail.map((item) => item.msg || JSON.stringify(item)).join('; ')
-  }
-  if (status === 504) {
-    return 'The request timed out on the server. Please try again.'
-  }
-  if (status === 502 || status === 503) {
-    return 'The AI service is temporarily unavailable. Please try again shortly.'
-  }
-  return `Request failed with HTTP ${status}.`
-}
-
-async function postJson(path, payload) {
-  const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), API_REQUEST_TIMEOUT_MS)
-
-  let response
-  try {
-    response = await fetch(buildApiUrl(path), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    })
-  } catch (err) {
-    if (err?.name === 'AbortError') {
-      throw new Error('The request timed out. Please try again.')
-    }
-    throw new Error(
-      'Unable to reach the server. Please check your connection and try again.',
-    )
-  } finally {
-    clearTimeout(timeoutId)
-  }
-
-  let data = null
-  try {
-    data = await response.json()
-  } catch {
-    data = null
-  }
-
-  if (!response.ok) {
-    throw new Error(formatErrorMessage(data, response.status))
-  }
-
-  return data
-}
+const API_BASE_URL = normalizeApiBaseUrl(import.meta.env.VITE_API_BASE_URL)
 
 function App() {
   const [backendStatus, setBackendStatus] = useState('loading')
@@ -95,15 +42,16 @@ function App() {
   const [editedBriefText, setEditedBriefText] = useState(null)
   const [copyState, setCopyState] = useState(null)
   const [pendingDiscardAction, setPendingDiscardAction] = useState(null)
+  const [selectedFinding, setSelectedFinding] = useState(null)
 
   const analysisEpochRef = useRef(0)
   const clarificationsRequestRef = useRef(0)
   const deliverablesRequestRef = useRef(0)
+  const originalRequestRef = useRef(null)
 
   useEffect(() => {
     let isUnmounted = false
     let activeController = null
-    let attemptTimeoutId = null
     let retryDelayId = null
 
     function waitForRetry(delayMs) {
@@ -116,6 +64,13 @@ function App() {
     }
 
     async function checkHealth() {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        if (!isUnmounted) {
+          setBackendStatus('disconnected')
+        }
+        return
+      }
+
       for (let attempt = 1; attempt <= HEALTH_CHECK_MAX_ATTEMPTS; attempt += 1) {
         if (isUnmounted) {
           return
@@ -123,45 +78,27 @@ function App() {
 
         const controller = new AbortController()
         activeController = controller
-        let timedOut = false
-        attemptTimeoutId = setTimeout(() => {
-          timedOut = true
-          controller.abort()
-        }, HEALTH_CHECK_TIMEOUT_MS)
 
-        try {
-          const response = await fetch(buildApiUrl('/api/health'), {
-            signal: controller.signal,
-          })
-          if (!response.ok) {
-            throw new Error(`HTTP ${response.status}`)
-          }
-          const data = await response.json()
-          if (data?.status !== 'ok') {
-            throw new Error('Unexpected health check status.')
-          }
-          if (!isUnmounted) {
-            setBackendStatus('connected')
-          }
+        const result = await probeBackendHealthOnce({
+          baseUrl: API_BASE_URL,
+          timeoutMs: HEALTH_CHECK_TIMEOUT_MS,
+          signal: controller.signal,
+        })
+
+        if (activeController === controller) {
+          activeController = null
+        }
+
+        if (isUnmounted || result.aborted) {
           return
-        } catch (err) {
-          if (isUnmounted || (err?.name === 'AbortError' && !timedOut)) {
-            return
-          }
-          if (attempt === HEALTH_CHECK_MAX_ATTEMPTS) {
-            setBackendStatus((prev) =>
-              prev === 'connected' ? prev : 'disconnected',
-            )
-            return
-          }
-        } finally {
-          if (attemptTimeoutId !== null) {
-            clearTimeout(attemptTimeoutId)
-            attemptTimeoutId = null
-          }
-          if (activeController === controller) {
-            activeController = null
-          }
+        }
+        if (result.ok) {
+          setBackendStatus('connected')
+          return
+        }
+        if (attempt === HEALTH_CHECK_MAX_ATTEMPTS) {
+          setBackendStatus('disconnected')
+          return
         }
 
         const delayMs =
@@ -171,14 +108,27 @@ function App() {
       }
     }
 
+    function handleOffline() {
+      if (!isUnmounted) {
+        setBackendStatus('disconnected')
+      }
+    }
+
+    function handleOnline() {
+      if (!isUnmounted) {
+        setBackendStatus('loading')
+        checkHealth()
+      }
+    }
+
     checkHealth()
+    window.addEventListener('offline', handleOffline)
+    window.addEventListener('online', handleOnline)
 
     return () => {
       isUnmounted = true
-      if (attemptTimeoutId !== null) {
-        clearTimeout(attemptTimeoutId)
-        attemptTimeoutId = null
-      }
+      window.removeEventListener('offline', handleOffline)
+      window.removeEventListener('online', handleOnline)
       if (retryDelayId !== null) {
         clearTimeout(retryDelayId)
         retryDelayId = null
@@ -195,6 +145,7 @@ function App() {
     setIsAnalyzing(true)
     setError('')
     setAnalysis(null)
+    setSelectedFinding(null)
     setEditedBriefText(null)
     setIsGeneratingClarifications(false)
     setClarifications(null)
@@ -205,8 +156,11 @@ function App() {
     setCopyState(null)
 
     try {
-      const data = await postJson('/api/analyze', {
-        project_request: projectRequest,
+      const data = await postJsonWithHealthRecovery({
+        baseUrl: API_BASE_URL,
+        path: '/api/analyze',
+        payload: { project_request: projectRequest },
+        onStatusChange: setBackendStatus,
       })
 
       if (analysisEpochRef.current !== activeAnalysisId) {
@@ -272,9 +226,14 @@ function App() {
     setClarificationsError('')
 
     try {
-      const data = await postJson('/api/clarifications', {
-        project_request: analysis.project_request,
-        findings: analysis.findings,
+      const data = await postJsonWithHealthRecovery({
+        baseUrl: API_BASE_URL,
+        path: '/api/clarifications',
+        payload: {
+          project_request: analysis.project_request,
+          findings: analysis.findings,
+        },
+        onStatusChange: setBackendStatus,
       })
 
       if (
@@ -323,9 +282,14 @@ function App() {
     setDeliverablesError('')
 
     try {
-      const data = await postJson('/api/deliverables', {
-        project_request: analysis.project_request,
-        findings: analysis.findings,
+      const data = await postJsonWithHealthRecovery({
+        baseUrl: API_BASE_URL,
+        path: '/api/deliverables',
+        payload: {
+          project_request: analysis.project_request,
+          findings: analysis.findings,
+        },
+        onStatusChange: setBackendStatus,
       })
 
       if (
@@ -407,6 +371,25 @@ function App() {
     }
   }
 
+  const handleSelectQuote = useCallback((candidate) => {
+    setSelectedFinding((current) => resolveNextSelectedFinding(current, candidate))
+  }, [])
+
+  useEffect(() => {
+    if (!selectedFinding || !originalRequestRef.current) {
+      return
+    }
+    const firstMark = originalRequestRef.current.querySelector('mark')
+    const scrollTarget = firstMark ?? originalRequestRef.current
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+    scrollTarget.scrollIntoView({
+      behavior: prefersReducedMotion ? 'auto' : 'smooth',
+      block: 'nearest',
+    })
+  }, [selectedFinding])
+
   const generatedBrief = analysis
     ? buildFinalBrief({
         analysis,
@@ -458,6 +441,16 @@ function App() {
           item.requires_confirmation || item.status === 'Requires Confirmation',
       ),
     )
+
+  const highlightResult =
+    analysis && selectedFinding
+      ? buildHighlightedSegments(analysis.project_request, selectedFinding.quote)
+      : null
+
+  const highlightMarkClass =
+    selectedFinding?.classification === 'Unclear'
+      ? 'rounded-sm bg-amber-200/80 text-slate-900 ring-1 ring-amber-500/40'
+      : 'rounded-sm bg-emerald-200/80 text-slate-900 ring-1 ring-emerald-500/40'
 
   const healthLabel =
     backendStatus === 'connected'
@@ -610,9 +603,64 @@ function App() {
                   </span>
                 </div>
               </div>
-              <p className="mt-3 whitespace-pre-wrap rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-relaxed text-slate-800">
-                {analysis.project_request}
+              <p
+                ref={originalRequestRef}
+                className="mt-3 whitespace-pre-wrap rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-relaxed text-slate-800"
+              >
+                {highlightResult
+                  ? highlightResult.segments.map((segment, index) =>
+                      segment.highlighted ? (
+                        <mark key={index} className={highlightMarkClass}>
+                          {segment.text}
+                        </mark>
+                      ) : (
+                        <Fragment key={index}>{segment.text}</Fragment>
+                      ),
+                    )
+                  : analysis.project_request}
               </p>
+
+              {selectedFinding && highlightResult && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className={`mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+                    highlightResult.hasMatch
+                      ? 'border-slate-200 bg-slate-50 text-slate-700'
+                      : 'border-amber-200 bg-amber-50 text-amber-800'
+                  }`}
+                >
+                  {highlightResult.hasMatch ? (
+                    <span>
+                      Highlighting{' '}
+                      <span className="font-semibold text-slate-900">
+                        {highlightResult.matchCount}
+                      </span>{' '}
+                      exact{' '}
+                      {highlightResult.matchCount === 1 ? 'match' : 'matches'} for{' '}
+                      <span className="font-semibold text-slate-900">
+                        {selectedFinding.requirement}
+                      </span>
+                      .
+                    </span>
+                  ) : (
+                    <span>
+                      No exact match found in the original request for{' '}
+                      <span className="font-mono font-semibold">
+                        &ldquo;{selectedFinding.quote}&rdquo;
+                      </span>
+                      .
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFinding(null)}
+                    className="cursor-pointer rounded border border-slate-300 bg-white px-2 py-0.5 font-medium text-slate-700 transition hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900"
+                  >
+                    Clear highlight
+                  </button>
+                </div>
+              )}
             </section>
 
             {CLASSIFICATION_ORDER.map((classification) => (
@@ -620,6 +668,8 @@ function App() {
                 key={classification}
                 classification={classification}
                 findings={groupedFindings[classification]}
+                selectedFindingKey={selectedFinding?.key ?? null}
+                onSelectQuote={handleSelectQuote}
               />
             ))}
 

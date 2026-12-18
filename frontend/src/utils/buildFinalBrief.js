@@ -1,8 +1,34 @@
+const EXPLICIT_EXCLUSION_PATTERN =
+  /\b(?:(?:do\s+not|don't|must\s+not|should\s+not|never)\s+(?:build|create|develop|implement|include|add|support|make|deliver)|(?:explicitly\s+|strictly\s+)?(?:out[- ]of[- ]scope|not\s+in\s+(?:the\s+)?(?:project\s+)?scope|not\s+part\s+of\s+(?:the\s+)?(?:project\s+)?scope)|(?:explicit\s+|negative\s+|scope\s+)?exclusions?(?:\s+of)?|explicitly\s+excluded|excluded\s+from(?:\s+(?:the|this|initial|current|v1|mvp|project))?\s+scope|exclud(?:e|ed|ing)\s+from\s+(?:the\s+|this\s+)?(?:project|initial|current|v1|mvp)?\s*scope|exclud(?:e|ed|ing)\s+(?:(?:a|an|the)\s+)?(?:[a-z0-9-]+\s+){0,2}(?:app|apps|application|applications|client|portal|feature|features|module|modules|integration|integrations|website|site|platform|support)|not\s+to\s+be\s+(?:built|created|developed|included|implemented|supported)|omitted\s+from\s+(?:the\s+|this\s+)?(?:project\s+)?scope|no\s+(?:native\s+|ios\s+|android\s+)?mobile\s+apps?)\b/i
+
+function normalizeText(value) {
+  return typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : ''
+}
+
+export function isExplicitExclusionFinding(finding) {
+  if (!finding || typeof finding !== 'object') {
+    return false
+  }
+  const fields = [
+    normalizeText(finding.requirement),
+    normalizeText(finding.explanation),
+    normalizeText(finding.supporting_quote),
+  ]
+  return fields.some((field) => field.length > 0 && EXPLICIT_EXCLUSION_PATTERN.test(field))
+}
+
 function formatFindingsList(findings, formatter, emptyMessage) {
   if (!findings || findings.length === 0) {
     return emptyMessage
   }
   return findings.map(formatter).join('\n')
+}
+
+function hasValidQuote(item) {
+  return (
+    typeof item?.supporting_quote === 'string' &&
+    item.supporting_quote.trim().length > 0
+  )
 }
 
 export function buildFinalBrief({ analysis, clarifications, deliverables }) {
@@ -19,20 +45,29 @@ export function buildFinalBrief({ analysis, clarifications, deliverables }) {
   const missing = analysis.findings.filter(
     (item) => item.classification === 'Missing',
   )
+  const unverifiedCount = analysis.findings.filter(
+    (item) => item.evidence_status === 'unverified',
+  ).length
 
   const hasUnresolved =
     unclear.length > 0 ||
     missing.length > 0 ||
+    unverifiedCount > 0 ||
     Boolean(
       deliverables?.deliverables?.some(
         (item) => item.requires_confirmation || item.status === 'Requires Confirmation',
       ),
     )
 
+  const unclearSummary =
+    unverifiedCount > 0
+      ? `${unclear.length} unclear (unresolved; ${unverifiedCount} unverified requiring manual review)`
+      : `${unclear.length} unclear (unresolved)`
+
   const overviewSection = [
     '## Project Overview',
     `Original Request: ${analysis.project_request}`,
-    `Summary: ${confirmed.length} confirmed, ${unclear.length} unclear (unresolved), ${missing.length} missing (unresolved).`,
+    `Summary: ${confirmed.length} confirmed, ${unclearSummary}, ${missing.length} missing (unresolved).`,
     hasUnresolved
       ? 'Scope Status: [UNRESOLVED ITEMS PRESENT] Confirm unclear and missing details with the client before finalizing scope.'
       : 'Scope Status: All extracted requirements are confirmed.',
@@ -42,8 +77,12 @@ export function buildFinalBrief({ analysis, clarifications, deliverables }) {
     '## Confirmed Requirements',
     formatFindingsList(
       confirmed,
-      (item) =>
-        `- ${item.requirement}: ${item.explanation} (Quote: "${item.supporting_quote}")`,
+      (item) => {
+        const quoteSuffix = hasValidQuote(item)
+          ? ` (Quote: "${item.supporting_quote}")`
+          : ''
+        return `- ${item.requirement}: ${item.explanation}${quoteSuffix}`
+      },
       '- None identified.',
     ),
   ].join('\n')
@@ -52,8 +91,21 @@ export function buildFinalBrief({ analysis, clarifications, deliverables }) {
     '## Unclear Requirements (Unresolved)',
     formatFindingsList(
       unclear,
-      (item) =>
-        `- [UNRESOLVED - NEEDS CLARIFICATION] ${item.requirement}: ${item.explanation} (Quote: "${item.supporting_quote}")`,
+      (item) => {
+        const isUnverified = item.evidence_status === 'unverified'
+        const isExcluded = isExplicitExclusionFinding(item)
+        const prefix = isUnverified
+          ? '[UNRESOLVED - UNVERIFIED - MANUAL REVIEW REQUIRED]'
+          : isExcluded
+            ? '[EXCLUDED - OUT OF SCOPE]'
+            : '[UNRESOLVED - NEEDS CLARIFICATION]'
+        const quoteSuffix = hasValidQuote(item)
+          ? ` (Quote: "${item.supporting_quote}")`
+          : isUnverified
+            ? ' (No verified supporting quote)'
+            : ' (No supporting quote)'
+        return `- ${prefix} ${item.requirement}: ${item.explanation}${quoteSuffix}`
+      },
       '- None identified.',
     ),
   ].join('\n')

@@ -1996,5 +1996,329 @@ class DeliverablesReliabilityTests(unittest.TestCase):
         )
 
 
+class DeliverablesExplicitExclusionTests(unittest.TestCase):
+    """Defense-in-depth tests preventing explicit scope exclusions from becoming Confirmed deliverables."""
+
+    def test_exclusion_findings_excluded_from_confirmed_refs_scope_text_and_safe_quotes(self):
+        request = (
+            "Build a responsive website. Explicitly out of scope: do not build a mobile app. "
+            "No native iOS app is excluded from scope."
+        )
+        # Deliberately pass Confirmed on exclusion findings (bypassing analysis.py) to test defense-in-depth.
+        website_finding = _make_finding(
+            "Build a responsive website",
+            "Confirmed",
+            "Build a responsive website",
+            explanation="Client explicitly requests a responsive website (excluding a mobile app).",
+        )
+        excl_by_quote = _make_finding(
+            "Mobile application",
+            "Confirmed",
+            "do not build a mobile app",
+            explanation="Extracted statement.",
+        )
+        excl_by_explanation = _make_finding(
+            "iOS client",
+            "Confirmed",
+            "native iOS app",
+            explanation="Native iOS app is explicitly out of scope.",
+        )
+        excl_by_req = _make_finding(
+            "Scope exclusion: Android portal",
+            "Unclear",
+            "out of scope",
+            explanation="Marked Unclear because it states an explicit scope exclusion.",
+        )
+
+        findings = [website_finding, excl_by_quote, excl_by_explanation, excl_by_req]
+        confirmed_reqs, safe_quotes, confirmed_findings, _, exclusion_findings = (
+            deliverables._extract_confirmed_references(findings)
+        )
+        scope_text = deliverables._build_confirmed_scope_text(request, findings)
+
+        self.assertEqual(confirmed_reqs, ["Build a responsive website"])
+        self.assertEqual(confirmed_findings, [website_finding])
+        self.assertEqual(safe_quotes, ["build a responsive website"])
+        self.assertEqual(len(exclusion_findings), 3)
+        self.assertIn("build a responsive website", scope_text)
+        self.assertNotIn("mobile app", scope_text)
+        self.assertNotIn("native ios app", scope_text)
+
+    def test_excluded_mobile_app_never_becomes_confirmed_while_website_stays_confirmed(self):
+        request = "Build a website. Explicitly out of scope: do not build a mobile app."
+        findings = [
+            _make_finding(
+                "Build a website",
+                "Confirmed",
+                "Build a website",
+                explanation="Client explicitly wants a website (excluding mobile app).",
+            ),
+            _make_finding(
+                "Do not build a mobile app",
+                "Confirmed",
+                "do not build a mobile app",
+                explanation="Marked Unclear because it states an explicit scope exclusion.",
+            ),
+        ]
+        raw_payload = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "Website Core Build",
+                        "description": "Build the requested website (excluding a mobile app).",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Build a website (Confirmed)",
+                    },
+                    {
+                        "title": "Mobile App Build",
+                        "description": "Build a mobile app for iOS and Android.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Do not build a mobile app (Confirmed)",
+                    },
+                    {
+                        "title": "Companion Mobile App",
+                        "description": "Deliver a companion mobile app alongside the site.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Build a website (Confirmed)",
+                    },
+                    {
+                        "title": "Website With Mixed Exclusion Basis",
+                        "description": "Build the core website.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Build a website (Confirmed), Do not build a mobile app",
+                    },
+                ]
+            }
+        )
+
+        res = deliverables.validate_deliverables_response(
+            raw_text=raw_payload,
+            original_request=request,
+            findings=findings,
+        )
+        by_title = {item.title: item for item in res.deliverables}
+
+        # Positive website deliverable stays Confirmed even when noting the exclusion parenthetically.
+        self.assertEqual(by_title["Website Core Build"].status, "Confirmed")
+        self.assertFalse(by_title["Website Core Build"].requires_confirmation)
+
+        # Excluded mobile app and mixed-basis deliverables are never Confirmed.
+        for rejected_title in (
+            "Mobile App Build",
+            "Companion Mobile App",
+            "Website With Mixed Exclusion Basis",
+        ):
+            self.assertEqual(
+                by_title[rejected_title].status,
+                "Requires Confirmation",
+                rejected_title,
+            )
+            self.assertTrue(by_title[rejected_title].requires_confirmation, rejected_title)
+
+        # Excluded finding is not reported as an uncovered confirmed requirement.
+        self.assertEqual(res.uncovered_confirmed_requirements, [])
+        self.assertEqual(res.downgraded_confirmed_requirements, [])
+
+    def test_excluded_findings_not_reported_as_uncovered_when_omitted_from_deliverables(self):
+        request = (
+            "Build a marketing website. "
+            "Out of scope: do not build a mobile app or SSO login."
+        )
+        findings = [
+            _make_finding("Build a marketing website", "Confirmed", "Build a marketing website"),
+            _make_finding(
+                "Do not build a mobile app",
+                "Confirmed",
+                "do not build a mobile app",
+                explanation="Explicit scope exclusion.",
+            ),
+            _make_finding(
+                "SSO login excluded",
+                "Confirmed",
+                "do not build a mobile app or SSO login",
+                explanation="SSO login is explicitly out of scope.",
+            ),
+        ]
+        # Ideal Gemini output emits ONLY the positive website deliverable.
+        raw_payload = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "Marketing Website Build",
+                        "description": "Build the marketing website.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Build a marketing website (Confirmed)",
+                    }
+                ]
+            }
+        )
+
+        res = deliverables.validate_deliverables_response(
+            raw_text=raw_payload,
+            original_request=request,
+            findings=findings,
+        )
+        self.assertEqual(len(res.deliverables), 1)
+        self.assertEqual(res.deliverables[0].status, "Confirmed")
+        self.assertEqual(res.uncovered_confirmed_requirements, [])
+        self.assertEqual(res.downgraded_confirmed_requirements, [])
+
+    def test_generate_deliverables_and_api_endpoint_enforce_exclusions_and_exact_quotes(self):
+        request = "Build a mobile-friendly website. Mobile app is explicitly out of scope."
+        confirmed_site = _make_finding(
+            "Build a mobile-friendly website",
+            "Confirmed",
+            "Build a mobile-friendly website",
+        )
+        excluded_app = _make_finding(
+            "Mobile app is explicitly out of scope",
+            "Unclear",
+            "Mobile app is explicitly out of scope",
+            explanation="Marked Unclear because it states an explicit scope exclusion.",
+        )
+        unverified_extra = analysis.RequirementFinding(
+            requirement="Booking calendar",
+            classification="Unclear",
+            supporting_quote=None,
+            explanation="Marked Unclear (unverified) because exact supporting evidence could not be verified; manual verification is required.",
+            evidence_status="unverified",
+        )
+
+        gemini_json = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "Mobile-Friendly Website",
+                        "description": "Build the mobile-friendly website.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Build a mobile-friendly website (Confirmed)",
+                    },
+                    {
+                        "title": "Mobile App",
+                        "description": "Build a native mobile app.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Build a mobile-friendly website (Confirmed)",
+                    },
+                ]
+            }
+        )
+
+        ai_rate_limiter.reset()
+        client = TestClient(main.app)
+        with patch.object(
+            deliverables,
+            "generate_structured_json",
+            return_value=(gemini_json, "gemini-2.5-flash"),
+        ) as mock_gen:
+            response = client.post(
+                "/api/deliverables",
+                json={
+                    "project_request": request,
+                    "findings": [
+                        confirmed_site.model_dump(),
+                        excluded_app.model_dump(),
+                        unverified_extra.model_dump(),
+                    ],
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        prompt_sent = mock_gen.call_args.kwargs["prompt"]
+        self.assertIn("Build a mobile-friendly website", prompt_sent)
+        self.assertNotIn("Marked Unclear because it states an explicit scope exclusion", prompt_sent)
+        self.assertNotIn("Booking calendar", prompt_sent)
+
+        data = response.json()
+        by_title = {item["title"]: item for item in data["deliverables"]}
+        self.assertEqual(by_title["Mobile-Friendly Website"]["status"], "Confirmed")
+        self.assertFalse(by_title["Mobile-Friendly Website"]["requires_confirmation"])
+        self.assertEqual(by_title["Mobile App"]["status"], "Requires Confirmation")
+        self.assertTrue(by_title["Mobile App"]["requires_confirmation"])
+        self.assertEqual(data["uncovered_confirmed_requirements"], [])
+
+        # Exclusion-only requests yield zero deliverables without calling Gemini.
+        with patch.object(deliverables, "generate_structured_json") as mock_skip:
+            excl_only = deliverables.generate_deliverables(
+                deliverables.DeliverablesRequest(
+                    project_request="Do not build a mobile app.",
+                    findings=[
+                        _make_finding(
+                            "Do not build a mobile app",
+                            "Unclear",
+                            "Do not build a mobile app",
+                            explanation="Explicit scope exclusion.",
+                        )
+                    ],
+                )
+            )
+        self.assertEqual(mock_skip.call_count, 0)
+        self.assertEqual(excl_only.deliverables, [])
+
+        # Exact-quote validation remains enforced on /api/deliverables.
+        ai_rate_limiter.reset()
+        bad_quote_res = client.post(
+            "/api/deliverables",
+            json={
+                "project_request": request,
+                "findings": [
+                    {
+                        "requirement": "Mobile app",
+                        "classification": "Unclear",
+                        "supporting_quote": "fabricated quote not in request",
+                        "explanation": "Out of scope.",
+                        "evidence_status": "verified",
+                    }
+                ],
+            },
+        )
+        self.assertEqual(bad_quote_res.status_code, 422)
+
+    def test_ordinary_positive_exclusion_filter_requirement_remains_confirmed(self):
+        request = "Build an order portal that lets admins export orders excluding canceled records."
+        findings = [
+            _make_finding("Order portal", "Confirmed", "order portal"),
+            _make_finding(
+                "Export orders excluding canceled records",
+                "Confirmed",
+                "export orders excluding canceled records",
+                explanation="Admins should export orders with canceled records excluded from CSV exports.",
+            ),
+        ]
+        raw_payload = json.dumps(
+            {
+                "deliverables": [
+                    {
+                        "title": "Order Portal",
+                        "description": "Build the order portal.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Order portal (Confirmed)",
+                    },
+                    {
+                        "title": "Order Export Filter",
+                        "description": "Allow admins to export orders excluding canceled records.",
+                        "status": "Confirmed",
+                        "requires_confirmation": False,
+                        "based_on": "Export orders excluding canceled records (Confirmed)",
+                    },
+                ]
+            }
+        )
+
+        res = deliverables.validate_deliverables_response(
+            raw_text=raw_payload,
+            original_request=request,
+            findings=findings,
+        )
+        self.assertEqual([d.status for d in res.deliverables], ["Confirmed", "Confirmed"])
+        self.assertEqual(res.uncovered_confirmed_requirements, [])
+
+
 if __name__ == "__main__":
     unittest.main()

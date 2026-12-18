@@ -1,12 +1,14 @@
 import json
 from typing import Literal
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from analysis import (
     MAX_FINDINGS_INPUT,
     MAX_PROJECT_REQUEST_LENGTH,
     RequirementFinding,
+    ensure_non_whitespace,
+    validate_findings_against_request,
 )
 from gemini_client import generate_structured_json
 from prompt_utils import delimit_untrusted_block
@@ -39,15 +41,24 @@ class ClarificationValidationError(ValueError):
 class ClarificationsRequest(BaseModel):
     """Request payload containing requirement findings from /api/analyze."""
 
+    project_request: str = Field(..., min_length=1, max_length=MAX_PROJECT_REQUEST_LENGTH)
     findings: list[RequirementFinding] = Field(
         ...,
         min_length=1,
         max_length=MAX_FINDINGS_INPUT,
     )
-    project_request: str | None = Field(
-        default=None,
-        max_length=MAX_PROJECT_REQUEST_LENGTH,
-    )
+
+    @field_validator("project_request")
+    @classmethod
+    def require_non_whitespace(cls, value: str) -> str:
+        """Reject whitespace-only requests while preserving the original string verbatim."""
+        return ensure_non_whitespace(value, "project_request")
+
+    @model_validator(mode="after")
+    def validate_supporting_quotes(self) -> "ClarificationsRequest":
+        """Reject fabricated or mismatched supporting quotes before calling Gemini."""
+        validate_findings_against_request(self.project_request, self.findings)
+        return self
 
 
 class ClarificationQuestion(BaseModel):
@@ -87,6 +98,7 @@ def validate_clarifications_response(
     allowed = {
         finding.requirement.strip(): finding.classification
         for finding in actionable_findings
+        if finding.evidence_status != "unverified"
     }
 
     seen_questions: set[str] = set()
@@ -120,10 +132,15 @@ def validate_clarifications_response(
 
 
 def generate_clarifications(payload: ClarificationsRequest) -> ClarificationsResponse:
-    """Generate prioritized clarification questions for Unclear and Missing findings."""
-    actionable = [
+    """Generate prioritized clarification questions for verified Unclear and Missing findings."""
+    verified_findings = [
         finding
         for finding in payload.findings
+        if finding.evidence_status != "unverified"
+    ]
+    actionable = [
+        finding
+        for finding in verified_findings
         if finding.classification in ("Unclear", "Missing")
     ]
     if not actionable:
@@ -131,7 +148,7 @@ def generate_clarifications(payload: ClarificationsRequest) -> ClarificationsRes
 
     confirmed = [
         finding.requirement
-        for finding in payload.findings
+        for finding in verified_findings
         if finding.classification == "Confirmed"
     ]
 

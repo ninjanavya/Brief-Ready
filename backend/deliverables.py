@@ -2,12 +2,14 @@ import json
 import re
 from typing import Literal
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from analysis import (
     MAX_FINDINGS_INPUT,
     MAX_PROJECT_REQUEST_LENGTH,
     RequirementFinding,
+    ensure_non_whitespace,
+    validate_findings_against_request,
 )
 from gemini_client import generate_structured_json
 from prompt_utils import delimit_untrusted_block
@@ -37,7 +39,8 @@ Strict rules:
    - Baseline items (such as deployment readiness, hosting setup, content inventory, or visual styling) whose specifics are not explicitly confirmed in `project_request` MUST use status `"Requires Confirmation"`.
 7. Avoid duplicate or overlapping checklist items and never repeat consecutive words (e.g., write `"notification"`, not `"notification notification"`). Consolidate overlapping `Confirmed` findings (such as `"Build a website"` and `"Portfolio content type"`) into one core deliverable rather than emitting near-duplicate entries, while keeping each item concise and distinct.
 8. Ensure EVERY `Confirmed` finding—especially security, authentication, access-control (RBAC, permissions, MFA/2FA), encryption, and audit-logging requirements—is represented in `deliverables` and explicitly cited in `based_on`.
-9. Include an accurate `based_on` reference naming the exact `findings` supporting each deliverable (listing the supporting `Confirmed` requirement(s), and any related `Unclear` or `Missing` dependencies or baseline necessity for `Requires Confirmation` items)."""
+9. Include an accurate `based_on` reference naming the exact `findings` supporting each deliverable (listing the supporting `Confirmed` requirement(s), and any related `Unclear` or `Missing` dependencies or baseline necessity for `Requires Confirmation` items).
+10. NEVER generate deliverables for explicitly excluded or out-of-scope features (such as "do not build a mobile app" or features stated as out of scope), even if mentioned in `project_request` or `findings`."""
 
 
 class DeliverablesValidationError(ValueError):
@@ -58,9 +61,13 @@ class DeliverablesRequest(BaseModel):
     @classmethod
     def require_non_whitespace(cls, value: str) -> str:
         """Reject whitespace-only requests while preserving the original string verbatim."""
-        if not value.strip():
-            raise ValueError("project_request must contain non-whitespace characters.")
-        return value
+        return ensure_non_whitespace(value, "project_request")
+
+    @model_validator(mode="after")
+    def validate_supporting_quotes(self) -> "DeliverablesRequest":
+        """Reject fabricated or mismatched supporting quotes before calling Gemini."""
+        validate_findings_against_request(self.project_request, self.findings)
+        return self
 
 
 class DeliverableItem(BaseModel):
@@ -118,6 +125,86 @@ _EXCLUSION_CONTEXT_PATTERN = re.compile(
     r"future\s+considerations?|aside\s+from|separate\s+from|"
     r"defer(?:red|ring)?\s+(?:to|for|until)|postponed\s+(?:to|for|until)|"
     r"(?:pushed|moved)\s+to\s+(?:a\s+)?(?:future|later)\s+phase)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_EXCLUSION_FINDING_PATTERN = re.compile(
+    r"\b(?:"
+    r"(?:do\s+not|don't|must\s+not|should\s+not|never)\s+"
+    r"(?:build|create|develop|implement|include|add|support|make|deliver)|"
+    r"(?:explicitly\s+|strictly\s+)?(?:out[- ]of[- ]scope|not\s+in\s+(?:the\s+)?(?:project\s+)?scope|"
+    r"not\s+part\s+of\s+(?:the\s+)?(?:project\s+)?scope)|"
+    r"(?:explicit\s+|negative\s+|scope\s+)?exclusions?(?:\s+of)?|"
+    r"explicitly\s+excluded|"
+    r"excluded\s+from(?:\s+(?:the|this|initial|current|v1|mvp|project))?\s+scope|"
+    r"exclud(?:e|ed|ing)\s+from\s+(?:the\s+|this\s+)?(?:project|initial|current|v1|mvp)?\s*scope|"
+    r"exclud(?:e|ed|ing)\s+(?:(?:a|an|the)\s+)?(?:[a-z0-9-]+\s+){0,2}"
+    r"(?:app|apps|application|applications|client|portal|feature|features|module|modules|"
+    r"integration|integrations|website|site|platform|support)|"
+    r"excluded(?!\s+from\s+(?!(?:the\s+|this\s+)?(?:project|initial|current|v1|mvp)?\s*scope\b))|"
+    r"not\s+to\s+be\s+(?:built|created|developed|included|implemented|supported)|"
+    r"omitted\s+from\s+(?:the\s+|this\s+)?(?:project\s+)?scope|"
+    r"no\s+(?:native\s+|ios\s+|android\s+)?mobile\s+apps?"
+    r")\b",
+    re.IGNORECASE,
+)
+_EXCLUSION_SCAFFOLDING_PATTERN = re.compile(
+    r"\b(?:"
+    r"(?:explicitly\s+|strictly\s+)?out[- ]of[- ]scope|"
+    r"not\s+in\s+(?:the\s+)?(?:project\s+)?scope|"
+    r"not\s+part\s+of\s+(?:the\s+)?(?:project\s+)?scope|"
+    r"(?:explicit\s+|negative\s+|scope\s+)?exclusions?(?:\s+of)?|"
+    r"explicitly\s+excluded|"
+    r"excluded(?:\s+from(?:\s+(?:the|this|initial|current|v1|mvp|project))?\s+scope)?|"
+    r"exclud(?:e|ing)(?:\s+from(?:\s+(?:the|this|initial|current|v1|mvp|project))?\s+scope)?|"
+    r"(?:do\s+not|don't|must\s+not|should\s+not|never)\s+"
+    r"(?:build|create|develop|implement|include|add|support|make|deliver)|"
+    r"not\s+to\s+be\s+(?:built|created|developed|included|implemented|supported)|"
+    r"omitted\s+from\s+(?:the\s+|this\s+)?(?:project\s+)?scope|"
+    r"no\s+(?=(?:native\s+|ios\s+|android\s+)?mobile\s+apps?\b)"
+    r")\b",
+    re.IGNORECASE,
+)
+_EDGE_CONNECTOR_WORDS_PATTERN = re.compile(
+    r"^(?:is|are|was|were|be|being|been|will|shall|should|must|can|could|may|might|"
+    r"a|an|the|for|of|to|as)\b\s*|"
+    r"\s*\b(?:is|are|was|were|be|being|been|a|an|the|for|of|to|as)$",
+    re.IGNORECASE,
+)
+_GENERIC_EXCLUDED_TERMS = frozenset(
+    {
+        "all",
+        "any",
+        "app",
+        "capabilities",
+        "capability",
+        "deliverable",
+        "deliverables",
+        "feature",
+        "features",
+        "functionality",
+        "item",
+        "items",
+        "module",
+        "modules",
+        "n/a",
+        "none",
+        "other",
+        "project",
+        "requirement",
+        "requirements",
+        "scope",
+        "system",
+        "that",
+        "them",
+        "thing",
+        "things",
+        "this",
+    }
+)
+_DELIVERABLE_CLAUSE_SPLIT_PATTERN = re.compile(
+    r"[.;\n]+|\(\s*|\)\s*|,\s*(?=(?:excluding|not\s+including|without|"
+    r"omitting|out\s+of\s+scope|not\s+in\s+scope|aside\s+from|separate\s+from|"
+    r"for\s+future\s+consideration|do\s+not|don't|must\s+not|should\s+not|never)\b)",
     re.IGNORECASE,
 )
 _PROMISES_OPTIONAL_IMPLEMENTATION_PATTERN = re.compile(
@@ -681,19 +768,146 @@ def _collapse_accidental_duplicate_words(
     return _CONSECUTIVE_DUPLICATE_WORD_PATTERN.sub(_replace, value)
 
 
+def _split_deliverable_clauses(text: str) -> list[str]:
+    """Split deliverable text into clauses while isolating parenthetical and exclusion clauses."""
+    normalized = _normalize_text(text)
+    if not normalized:
+        return []
+    return [
+        part.strip()
+        for part in _DELIVERABLE_CLAUSE_SPLIT_PATTERN.split(normalized)
+        if part and part.strip()
+    ]
+
+
+def _is_exclusion_clause(clause: str) -> bool:
+    """Return True when a clause states an exclusion without proposing implementation."""
+    return bool(
+        _EXCLUSION_CONTEXT_PATTERN.search(clause)
+        or _EXPLICIT_EXCLUSION_FINDING_PATTERN.search(clause)
+    ) and not bool(_PROMISES_OPTIONAL_IMPLEMENTATION_PATTERN.search(clause))
+
+
+def _is_explicit_exclusion_finding(finding: RequirementFinding) -> bool:
+    """Identify explicit scope-exclusion findings from requirement, explanation, and supporting_quote."""
+    if _EXPLICIT_EXCLUSION_FINDING_PATTERN.search(finding.requirement):
+        return True
+    if finding.supporting_quote and _EXPLICIT_EXCLUSION_FINDING_PATTERN.search(
+        finding.supporting_quote
+    ):
+        return True
+
+    explanation = (finding.explanation or "").strip()
+    if not explanation:
+        return False
+
+    lower_expl = explanation.lower()
+    if "scope exclusion" in lower_expl or "explicit exclusion" in lower_expl:
+        return True
+
+    if not _EXPLICIT_EXCLUSION_FINDING_PATTERN.search(explanation):
+        return False
+
+    finding_terms = [finding.requirement]
+    if finding.supporting_quote:
+        finding_terms.append(finding.supporting_quote)
+
+    # Check non-parenthetical main clauses first so a positive finding mentioning
+    # an excluded sibling in passing (e.g. "(excluding mobile app)") is preserved.
+    main_text = re.sub(r"\([^)]*\)", " ", explanation)
+    if _EXPLICIT_EXCLUSION_FINDING_PATTERN.search(main_text):
+        main_clauses = re.split(
+            r"[.;\n]+|,\s*(?=(?:while|whereas|although|excluding|out\s+of\s+scope)\b)",
+            _normalize_text(main_text),
+        )
+        for idx, clause in enumerate(main_clauses):
+            cleaned = clause.strip()
+            if not cleaned or not _EXPLICIT_EXCLUSION_FINDING_PATTERN.search(cleaned):
+                continue
+            if idx == 0 or any(_matches_phrase(cleaned, term) for term in finding_terms):
+                return True
+
+    for clause in _split_deliverable_clauses(explanation):
+        if _EXPLICIT_EXCLUSION_FINDING_PATTERN.search(clause) and any(
+            _matches_phrase(clause, term) for term in finding_terms
+        ):
+            return True
+
+    return False
+
+
+def _strip_exclusion_scaffolding(text: str) -> str:
+    """Extract the excluded feature noun phrase by removing scope-exclusion boilerplate."""
+    cleaned = _EXCLUSION_SCAFFOLDING_PATTERN.sub(" ", text)
+    cleaned = _normalize_text(re.sub(r"[:;,.\-()\[\]\"']+", " ", cleaned))
+    while cleaned:
+        updated = _EDGE_CONNECTOR_WORDS_PATTERN.sub("", cleaned).strip()
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned
+
+
+def _extract_excluded_target_phrases(
+    exclusion_findings: list[RequirementFinding],
+) -> list[str]:
+    """Collect normalized excluded feature targets from explicit exclusion findings."""
+    targets: list[str] = []
+    seen: set[str] = set()
+    for finding in exclusion_findings:
+        for source in (finding.requirement, finding.supporting_quote or ""):
+            if not source.strip():
+                continue
+            candidate = _strip_exclusion_scaffolding(source)
+            if (
+                len(candidate) < 3
+                or candidate in _GENERIC_EXCLUDED_TERMS
+                or candidate in seen
+            ):
+                continue
+            seen.add(candidate)
+            targets.append(candidate)
+    return targets
+
+
+def _matches_excluded_target(norm_text: str, target: str) -> bool:
+    """Match an excluded feature target or simple singular/plural variant."""
+    if _matches_phrase(norm_text, target):
+        return True
+    if target.endswith("s") and len(target) > 4:
+        return _matches_phrase(norm_text, target[:-1])
+    if len(target) >= 3:
+        return _matches_phrase(norm_text, f"{target}s")
+    return False
+
+
 def _extract_confirmed_references(
     findings: list[RequirementFinding] | None,
-) -> tuple[list[str], list[str], list[RequirementFinding], list[str]]:
-    """Return (confirmed_requirements, safe_quote_aliases, confirmed_findings, safe_unclear_quotes)."""
+) -> tuple[
+    list[str],
+    list[str],
+    list[RequirementFinding],
+    list[str],
+    list[RequirementFinding],
+]:
+    """Return (confirmed_requirements, safe_quote_aliases, confirmed_findings, safe_unclear_quotes, exclusion_findings)."""
     if not findings:
-        return [], [], [], []
+        return [], [], [], [], []
 
-    confirmed_findings = [f for f in findings if f.classification == "Confirmed"]
+    exclusion_findings: list[RequirementFinding] = []
+    eligible_findings: list[RequirementFinding] = []
+    for finding in findings:
+        if _is_explicit_exclusion_finding(finding):
+            exclusion_findings.append(finding)
+        else:
+            eligible_findings.append(finding)
+
+    confirmed_findings = [f for f in eligible_findings if f.classification == "Confirmed"]
     confirmed_requirements = [f.requirement for f in confirmed_findings]
     unresolved_texts = [
         _normalize_text(f"{f.requirement} {f.supporting_quote or ''}")
         for f in findings
-        if f.classification in ("Unclear", "Missing")
+        if f in exclusion_findings or f.classification in ("Unclear", "Missing")
     ]
     confirmed_texts = [
         _normalize_text(f"{f.requirement} {f.supporting_quote or ''}")
@@ -708,7 +922,7 @@ def _extract_confirmed_references(
         norm_quote = _normalize_text(finding.supporting_quote)
         if len(norm_quote) < 2 or norm_quote in seen_quotes:
             continue
-        # Reject quotes that also appear inside Unclear/Missing findings to avoid ambiguity.
+        # Reject quotes that also appear inside Unclear/Missing/Exclusion findings to avoid ambiguity.
         quote_pattern = rf"(?<!\w){re.escape(norm_quote)}(?![a-z0-9_])"
         if any(re.search(quote_pattern, text) for text in unresolved_texts):
             continue
@@ -717,7 +931,7 @@ def _extract_confirmed_references(
 
     safe_unclear_quotes: list[str] = []
     seen_unclear: set[str] = set()
-    for finding in findings:
+    for finding in eligible_findings:
         if finding.classification != "Unclear" or not finding.supporting_quote:
             continue
         norm_quote = _normalize_text(finding.supporting_quote)
@@ -729,7 +943,13 @@ def _extract_confirmed_references(
         seen_unclear.add(norm_quote)
         safe_unclear_quotes.append(norm_quote)
 
-    return confirmed_requirements, safe_quote_aliases, confirmed_findings, safe_unclear_quotes
+    return (
+        confirmed_requirements,
+        safe_quote_aliases,
+        confirmed_findings,
+        safe_unclear_quotes,
+        exclusion_findings,
+    )
 
 
 def _matches_phrase(norm_text: str, phrase: str) -> bool:
@@ -835,7 +1055,7 @@ def _build_confirmed_scope_text(
         return ""
     parts: list[str] = []
     for finding in findings:
-        if finding.classification == "Confirmed":
+        if finding.classification == "Confirmed" and not _is_explicit_exclusion_finding(finding):
             parts.append(finding.requirement)
             if finding.supporting_quote:
                 parts.append(finding.supporting_quote)
@@ -959,21 +1179,31 @@ def _has_optional_or_speculative_scope(item: DeliverableItem) -> bool:
     if _OPTIONAL_TITLE_PATTERN.search(item.title):
         return True
 
-    norm_desc = _normalize_text(item.description)
-    clauses = re.split(
-        r"[.;\n]+|\(\s*|\)\s*|,\s*(?=(?:excluding|not\s+including|without|"
-        r"omitting|out\s+of\s+scope|aside\s+from|separate\s+from|for\s+future\s+consideration))",
-        norm_desc,
-    )
-    for clause in clauses:
-        cleaned = clause.strip()
-        if not cleaned or not _OPTIONAL_CLAUSE_PATTERN.search(cleaned):
+    for clause in _split_deliverable_clauses(item.description):
+        if not _OPTIONAL_CLAUSE_PATTERN.search(clause):
             continue
-        if _EXCLUSION_CONTEXT_PATTERN.search(
-            cleaned
-        ) and not _PROMISES_OPTIONAL_IMPLEMENTATION_PATTERN.search(cleaned):
+        if _is_exclusion_clause(clause):
             continue
         return True
+    return False
+
+
+def _has_excluded_feature_claim(
+    item: DeliverableItem,
+    excluded_targets: list[str],
+) -> bool:
+    """Return True when a deliverable proposes building an explicitly excluded feature."""
+    if not excluded_targets:
+        return False
+
+    for clause in (
+        *_split_deliverable_clauses(item.title),
+        *_split_deliverable_clauses(item.description),
+    ):
+        if _is_exclusion_clause(clause):
+            continue
+        if any(_matches_excluded_target(clause, target) for target in excluded_targets):
+            return True
     return False
 
 
@@ -1056,8 +1286,10 @@ def _item_has_unresolved_dependency(
     safe_unclear_quotes: list[str],
     confirmed_scope_text: str,
     findings_provided: bool,
+    exclusion_references: tuple[str, ...] = (),
+    excluded_targets: list[str] | None = None,
 ) -> bool:
-    """Detect deliverables marked Confirmed despite missing backing, unresolved deps, or unsupported claims."""
+    """Detect deliverables marked Confirmed despite missing backing, unresolved deps, exclusions, or unsupported claims."""
     if findings_provided and not _has_confirmed_reference(
         item.based_on,
         confirmed_requirements=confirmed_requirements,
@@ -1073,7 +1305,9 @@ def _item_has_unresolved_dependency(
     if stripped_basis:
         if _EXPLICIT_UNRESOLVED_BASIS_PATTERN.search(stripped_basis):
             return True
-        for req in (*unresolved_requirements, *safe_unclear_quotes):
+        if _EXPLICIT_EXCLUSION_FINDING_PATTERN.search(stripped_basis):
+            return True
+        for req in (*unresolved_requirements, *safe_unclear_quotes, *exclusion_references):
             if _matches_phrase(stripped_basis, req):
                 return True
 
@@ -1081,6 +1315,9 @@ def _item_has_unresolved_dependency(
         return True
 
     if _has_optional_or_speculative_scope(item):
+        return True
+
+    if excluded_targets and _has_excluded_feature_claim(item, excluded_targets):
         return True
 
     return _has_unsupported_scope_claim(
@@ -1107,14 +1344,28 @@ def validate_deliverables_response(
         ) from exc
 
     findings_provided = findings is not None
-    confirmed_requirements, safe_quote_aliases, confirmed_findings, safe_unclear_quotes = (
-        _extract_confirmed_references(findings)
-    )
+    if findings is not None:
+        findings = [f for f in findings if f.evidence_status != "unverified"]
+    (
+        confirmed_requirements,
+        safe_quote_aliases,
+        confirmed_findings,
+        safe_unclear_quotes,
+        exclusion_findings,
+    ) = _extract_confirmed_references(findings)
+    exclusion_set = set(map(id, exclusion_findings))
     unresolved_requirements = [
         f.requirement
         for f in (findings or [])
-        if f.classification in ("Unclear", "Missing")
+        if id(f) not in exclusion_set and f.classification in ("Unclear", "Missing")
     ]
+    exclusion_references = tuple(
+        ref
+        for f in exclusion_findings
+        for ref in (f.requirement, f.supporting_quote or "")
+        if ref and ref.strip()
+    )
+    excluded_targets = _extract_excluded_target_phrases(exclusion_findings)
     confirmed_scope_text = _build_confirmed_scope_text(
         original_request=original_request,
         findings=findings,
@@ -1158,6 +1409,8 @@ def validate_deliverables_response(
             safe_unclear_quotes=safe_unclear_quotes,
             confirmed_scope_text=confirmed_scope_text,
             findings_provided=findings_provided,
+            exclusion_references=exclusion_references,
+            excluded_targets=excluded_targets,
         ):
             resolved_status = "Requires Confirmation"
 
@@ -1221,10 +1474,22 @@ def validate_deliverables_response(
 
 
 def generate_deliverables(payload: DeliverablesRequest) -> DeliverablesResponse:
-    """Generate a practical deliverables checklist from analysis findings and request."""
+    """Generate a practical deliverables checklist from verified analysis findings and request."""
+    verified_findings = [
+        f for f in payload.findings if f.evidence_status != "unverified"
+    ]
+    eligible_findings = [
+        f for f in verified_findings if not _is_explicit_exclusion_finding(f)
+    ]
+    if not eligible_findings:
+        return DeliverablesResponse(
+            project_request=payload.project_request,
+            deliverables=[],
+        )
+
     prompt_data = {
         "project_request": payload.project_request,
-        "findings": [f.model_dump() for f in payload.findings],
+        "findings": [f.model_dump() for f in eligible_findings],
     }
     boundary, delimited_data = delimit_untrusted_block(
         json.dumps(prompt_data, indent=2),
@@ -1245,5 +1510,5 @@ def generate_deliverables(payload: DeliverablesRequest) -> DeliverablesResponse:
     return validate_deliverables_response(
         raw_text=raw_text,
         original_request=payload.project_request,
-        findings=payload.findings,
+        findings=verified_findings,
     )
