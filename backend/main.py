@@ -27,6 +27,7 @@ from gemini_client import (
     GeminiConfigError,
     GeminiServiceError,
     GeminiTimeoutError,
+    GeminiTransientError,
     get_default_model,
     get_gemini_api_key,
 )
@@ -96,6 +97,13 @@ def _run_ai_endpoint(handler, *args):
     except GeminiTimeoutError as exc:
         logger.warning("Gemini request timed out: %s", exc)
         raise HTTPException(status_code=504, detail=str(exc)) from exc
+    except GeminiTransientError as exc:
+        logger.warning("Transient Gemini availability error: %s", exc)
+        raise HTTPException(
+            status_code=503,
+            detail=str(exc),
+            headers={"Retry-After": "5"},
+        ) from exc
     except GeminiServiceError as exc:
         logger.warning("Gemini service error: %s", exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc

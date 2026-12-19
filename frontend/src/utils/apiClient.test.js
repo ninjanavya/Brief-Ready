@@ -194,4 +194,12 @@ test('probeBackendHealthOnce reports parent abort cleanly without masking discon
     formatErrorMessage(null, 504),
     'The request timed out on the server. Please try again.',
   )
+  assert.equal(
+    formatErrorMessage(null, 503),
+    'The AI service is temporarily unavailable due to high demand. Please wait a few seconds and try again.',
+  )
+  assert.equal(
+    formatErrorMessage(null, 502),
+    'The AI service could not complete the request cleanly. Please try again shortly.',
+  )
 })

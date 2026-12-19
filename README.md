@@ -12,24 +12,51 @@ BriefReady uses Google Gemini with strict backend validation to separate what is
 
 ## Core Features & User Workflow
 
-1. **Paste Client Project Request**
-   - Enter or paste a raw client message into the **Client Project Request** form and click **Generate Brief**.
-   - The frontend verifies backend connectivity via `GET /api/health` (`Backend Connected` / `Backend Disconnected`).
-2. **Requirement Extraction & Provenance Validation (`POST /api/analyze`)**
+1. **Paste or Sample Client Project Request**
+   - Enter or paste a raw client message into the **Client Project Request** form (or load one of 3 curated sample buttons: *Conflicting E-commerce Requirements*, *Vague Portfolio Request*, *Future Scope and Explicit Exclusion*) and click **Generate Brief**.
+   - The frontend verifies backend connectivity via `GET /api/health` (`Backend Connected` / `Backend Disconnected`) and provides one-click **Retry** recovery if a request fails.
+2. **Requirement Extraction, Semantic Repair & Provenance Validation (`POST /api/analyze`)**
    - Preserves the original request verbatim and classifies findings into **Confirmed**, **Unclear**, and **Missing**.
-   - Every **Confirmed** and **Unclear** finding includes an exact, character-for-character `supporting_quote` from the original request (rejected by the backend if not an exact substring).
-   - **Missing** findings represent unprovided information and explicitly have `supporting_quote: null`.
-3. **Clarification Questions (`POST /api/clarifications`)**
-   - Click **Generate Clarification Questions** below the findings to generate up to 8 deduplicated, scope-prioritized (`High`, `Medium`, `Low`) questions targeting only **Unclear** and **Missing** findings.
-   - If all findings are **Confirmed**, the UI notes that no clarification questions are needed.
-4. **Deliverables Checklist (`POST /api/deliverables`)**
-   - Click **Generate Deliverables Checklist** to build a deduplicated checklist grounded strictly in **Confirmed** requirements and necessary baseline deliverables without assuming unspecified features or technologies.
+   - Every **Confirmed** and **Unclear** finding includes an exact, character-for-character `supporting_quote` from the original request; **Missing** findings require `supporting_quote: null`.
+   - When Gemini output fails structural or quote checks, the backend executes at most **1** semantic repair attempt (`MAX_REPAIR_ATTEMPTS = 1`) within a shared `70.0s` budget (`MAX_ANALYSIS_WALL_TIME_SECONDS`) and deterministically revalidates the result—marking unresolved non-Missing items as `evidence_status: "unverified"` (never `Confirmed`) and excluding them from downstream generation.
+3. **Interactive Evidence Highlighting & Scope Exclusions**
+   - Clicking any verified **Confirmed** or **Unclear** finding's quote highlights every exact, case-sensitive occurrence in the **Original Request** box, merging repeated/overlapping spans cleanly without altering the source text.
+   - **Missing** items (`supporting_quote: null`) and `unverified` findings (badged **Unverified · Manual Review**) are non-clickable; explicit scope exclusions downgraded to **Unclear** display **Explicit Exclusion · Out of Scope**.
+4. **Clarification Questions (`POST /api/clarifications`)**
+   - Click **Generate Clarification Questions** below the findings to generate up to 8 deduplicated, scope-prioritized (`High`, `Medium`, `Low`) questions targeting only verified **Unclear** and **Missing** findings (re-validating exact quotes against `project_request` before calling Gemini).
+   - If all findings are **Confirmed**, the UI notes that no clarification questions are needed. Prior questions stay preserved on transient failures alongside an inline **Retry** action.
+5. **Deliverables Checklist (`POST /api/deliverables`)**
+   - Click **Generate Deliverables Checklist** to build a deduplicated checklist grounded strictly in verified **Confirmed** requirements and necessary baseline deliverables without assuming unspecified features or technologies, excluding scope exclusions and `unverified` findings.
    - Items whose scope depends on **Unclear** or **Missing** information are clearly marked **Requires Confirmation**.
-5. **Editable Final Project Brief**
-   - Automatically assembles a structured brief with six sections: **Project Overview**, **Confirmed Requirements**, **Unclear Requirements (Unresolved)**, **Missing Information (Unresolved - Not Provided)**, **Clarification Questions**, and **Deliverables**.
-   - Unresolved items are explicitly labeled, and no answers are invented for missing information.
-   - Edit the brief directly in the browser, click **Sync Latest Results** if you want to re-sync after manual edits, or click **Copy Brief** to copy the current brief text to your clipboard with success/error feedback.
+6. **Editable & Exportable Final Project Brief**
+   - Automatically assembles a structured Markdown brief with six sections: **Project Overview**, **Confirmed Requirements**, **Unclear Requirements (Unresolved)**, **Missing Information (Unresolved - Not Provided)**, **Clarification Questions**, and **Deliverables**.
+   - Unresolved, `unverified`, and `[EXCLUDED - OUT OF SCOPE]` items are explicitly labeled, and null quotes never render as `"null"`.
+   - Edit the brief directly in the browser, click **Sync Latest Results** to re-sync after manual edits, click **Copy Brief** to copy to the clipboard, or click **Download Markdown** to export the exact visible brief as a sanitized `.md` file via Blob download.
    - Submitting a new analysis automatically updates the final brief and clears previous manual edits, clarification questions, and deliverables.
+
+## Round 3 Key Improvements
+
+- **Exact Evidence Highlighting (`highlightQuote.js`, `FindingsGroup.jsx`, `App.jsx`):** Case-sensitive multi-occurrence substring matching with overlapping-span merging so clicking a requirement highlights grounded evidence in the original text without corrupting characters.
+- **Bounded Semantic Retry-and-Repair (`analysis.py`):** Deterministic revalidation (`GeminiAnalysisPayload` + exact substring, null-`Missing`, future/tentative, and explicit-exclusion checks) paired with at most 1 repair pass inside a `70.0s` shared deadline (`MAX_RETRY_WALL_TIME_SECONDS = 50.0` in `gemini_client.py`) and safe `unverified` fallback instead of crashing or promoting ungrounded claims.
+- **Curated Evaluation Framework (`backend/evals/`):** An 18-case benchmark (`cases.json`) across 6 categories scored deterministically by `scoring.py` and executed by `run_eval.py`, tracking recall, false `Missing`, unsafe overconfirmation, exact/null quote validity, `unverified` invariants, and explicit exclusions while routing ambiguous matches to manual review.
+
+## Curated Evaluation Results (V2 Prompt)
+
+Evaluated via `backend/evals/run_eval.py` over the 18 curated cases (`3` cases each across *Clear requirements*, *Vague requirements*, *Missing information*, *Conflicting instructions*, *Future/tentative requirements*, and *Tricky/adversarial wording*):
+
+| Metric | Verified V2 Result |
+| --- | --- |
+| Cases completed | `18/18` (`0` infrastructure failures, `0` structural failures) |
+| Confirmed recall | `98.80%` (`82/83`) |
+| Unclear recall | `93.75%` (`30/32`) |
+| Missing recall | `84.27%` (`75/89`) |
+| False Missing | `0%` (`0/84`) |
+| Unsafe overconfirmation | `0%` (`0/81`) |
+| Exact quote validity | `100%` (`112/112`) |
+| Missing null-quote validity | `100%` (`84/84`) |
+| Manual review queue | `26` items |
+
+> **Scope & Caveat:** These metrics reflect a single run on BriefReady’s curated 18-case synthetic evaluation dataset rather than a guarantee of production accuracy across arbitrary client inputs. Model behavior can still vary across runs, and the `26` manual review queue items identify ambiguous paraphrases or additional unlisted `Missing` suggestions that require human judgment rather than automated pass/fail scoring.
 
 ## Technology Stack
 
@@ -51,15 +78,28 @@ BriefReady uses Google Gemini with strict backend validation to separate what is
 Brief Ready/
 ├── .gitignore
 ├── README.md
+├── render.yaml
 ├── backend/
 │   ├── .env.example          # Environment variable template
-│   ├── analysis.py           # /api/analyze prompt, Pydantic schemas, exact-quote validation
-│   ├── clarifications.py     # /api/clarifications schemas, grounding, deduplication, cap (8)
-│   ├── deliverables.py       # /api/deliverables schemas, confirmation flags, deduplication
-│   ├── gemini_client.py      # Loads backend/.env and wraps google.genai.Client
-│   ├── main.py               # FastAPI application and route definitions
-│   └── requirements.txt      # Backend Python dependencies
+│   ├── analysis.py           # /api/analyze prompt, Pydantic schemas, exact-quote & semantic repair
+│   ├── clarifications.py     # /api/clarifications schemas, quote checks, deduplication, cap (8)
+│   ├── deliverables.py       # /api/deliverables schemas, exclusion guards, confirmation flags
+│   ├── gemini_client.py      # Gemini client wrapper, bounded backoff/jitter, timeout & 503/429 handling
+│   ├── main.py               # FastAPI application, CORS, error mapping, and route definitions
+│   ├── prompt_utils.py       # Per-request randomized untrusted-input delimiter helpers
+│   ├── rate_limiter.py       # Sliding-window per-IP rate limiting for AI endpoints
+│   ├── requirements.txt      # Backend Python dependencies
+│   ├── evals/
+│   │   ├── cases.json        # Curated 18-case benchmark across 6 scoping categories
+│   │   ├── run_eval.py       # CLI runner calling analyze_project_request() and scoring results
+│   │   └── scoring.py        # Deterministic concept, quote, exclusion, and manual-review scorer
+│   └── tests/
+│       ├── test_analysis.py          # Analysis validation, semantic repair, and V2 prompt tests
+│       ├── test_deliverables.py      # Deliverables grounding and exclusion safeguard tests
+│       ├── test_eval_scoring.py      # Offline unit tests for evaluation scoring rules
+│       └── test_production_safety.py # Endpoint validation, rate limiting, and error-mapping tests
 └── frontend/
+    ├── .env.example
     ├── index.html
     ├── package.json
     ├── vite.config.js        # Vite + Tailwind plugin + /api proxy to 127.0.0.1:8000
@@ -69,11 +109,21 @@ Brief Ready/
         ├── main.jsx
         ├── components/
         │   ├── ClarificationsSection.jsx
+        │   ├── ConfirmDiscardDialog.jsx
         │   ├── DeliverablesSection.jsx
         │   ├── FinalBriefSection.jsx
         │   └── FindingsGroup.jsx
         └── utils/
-            └── buildFinalBrief.js
+            ├── apiClient.js          # Request timeout, health probing, and HTTP status messaging
+            ├── apiClient.test.js
+            ├── buildFinalBrief.js    # Brief Markdown builder, exclusion detection & .md download
+            ├── buildFinalBrief.test.js
+            ├── highlightQuote.js     # Exact quote matching and overlapping-span highlighting
+            ├── highlightQuote.test.js
+            ├── sampleRequests.js     # Curated sample presets and shared submit/retry helpers
+            ├── sampleRequests.test.js
+            ├── sectionGeneration.js  # In-flight locks, epoch guards, and section retry helpers
+            └── sectionGeneration.test.js
 ```
 
 ## Local Setup Instructions
@@ -157,6 +207,6 @@ npm run build
 
 - **Deployment architecture & cold starts:** Configured for deployment with the React frontend hosted on Vercel (`https://brief-ready-lovat.vercel.app`, configured via `VITE_API_BASE_URL`) and the FastAPI backend hosted on Render (`https://brief-ready-phzr.onrender.com`, configured via `render.yaml` with `CORS_ORIGINS`). Local development uses Vite's dev proxy (`127.0.0.1:5173` → `127.0.0.1:8000`). On free-tier Render instances, initial requests after idle spin-down can experience cold-start delays.
 - **No persistence or accounts:** All analysis results, clarification questions, deliverables, and brief edits live in browser memory and are lost on page refresh. There is no database, history, or user authentication.
-- **Clipboard-only export:** The final brief can be edited and copied to the clipboard (`Copy Brief`); PDF, Markdown, or document file downloads are not implemented.
-- **External Gemini API dependency:** Analysis, clarifications, and deliverables require internet access and a valid `GEMINI_API_KEY`. Transient upstream Gemini capacity errors (such as `503 UNAVAILABLE`) or validation errors surface as `502` responses in the UI and require retrying.
+- **Clipboard & Markdown export only:** The final brief can be edited, copied (`Copy Brief`), or downloaded as a `.md` file (`Download Markdown`); PDF or Word document generation is not implemented.
+- **External Gemini API dependency & error mapping:** Analysis, clarifications, and deliverables require internet access and a valid `GEMINI_API_KEY`. Transient upstream Gemini `429` (`RESOURCE_EXHAUSTED`) and `503` (`UNAVAILABLE`) errors fail over cleanly to **HTTP `503`** with a `Retry-After: 5` header after bounded backend retries (`50.0s` retry wall-time cap); missing API configuration returns **HTTP `503`**; upstream timeouts return **HTTP `504`**; other upstream service errors or structured output validation failures return **HTTP `502`**; per-IP rate limits return **HTTP `429`**. All three AI flows surface errors in the UI with manual **Retry** support.
 - **Single-pass workflow:** Clarification answers cannot yet be fed back into the backend to re-evaluate findings automatically; unresolved updates are currently made by editing the final brief text directly.

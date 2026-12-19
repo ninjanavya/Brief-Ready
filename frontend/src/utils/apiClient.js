@@ -22,8 +22,11 @@ export function formatErrorMessage(data, status) {
   if (status === 504) {
     return 'The request timed out on the server. Please try again.'
   }
-  if (status === 502 || status === 503) {
-    return 'The AI service is temporarily unavailable. Please try again shortly.'
+  if (status === 503) {
+    return 'The AI service is temporarily unavailable due to high demand. Please wait a few seconds and try again.'
+  }
+  if (status === 502) {
+    return 'The AI service could not complete the request cleanly. Please try again shortly.'
   }
   return `Request failed with HTTP ${status}.`
 }

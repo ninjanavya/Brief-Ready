@@ -4,7 +4,10 @@ import ConfirmDiscardDialog from './components/ConfirmDiscardDialog.jsx'
 import DeliverablesSection from './components/DeliverablesSection.jsx'
 import FinalBriefSection from './components/FinalBriefSection.jsx'
 import FindingsGroup from './components/FindingsGroup.jsx'
-import { buildFinalBrief } from './utils/buildFinalBrief.js'
+import {
+  buildFinalBrief,
+  downloadBriefAsMarkdown,
+} from './utils/buildFinalBrief.js'
 import {
   HEALTH_CHECK_MAX_ATTEMPTS,
   HEALTH_CHECK_RETRY_DELAYS_MS,
@@ -17,6 +20,12 @@ import {
   buildHighlightedSegments,
   resolveNextSelectedFinding,
 } from './utils/highlightQuote.js'
+import { executeSectionGeneration } from './utils/sectionGeneration.js'
+import {
+  CURATED_SAMPLE_REQUESTS,
+  selectSampleRequest,
+  triggerAnalyzeSubmission,
+} from './utils/sampleRequests.js'
 
 const CLASSIFICATION_ORDER = ['Confirmed', 'Unclear', 'Missing']
 const MAX_PROJECT_REQUEST_LENGTH = 10000
@@ -41,12 +50,16 @@ function App() {
 
   const [editedBriefText, setEditedBriefText] = useState(null)
   const [copyState, setCopyState] = useState(null)
+  const [downloadState, setDownloadState] = useState(null)
   const [pendingDiscardAction, setPendingDiscardAction] = useState(null)
   const [selectedFinding, setSelectedFinding] = useState(null)
 
   const analysisEpochRef = useRef(0)
+  const analyzeInFlightRef = useRef(false)
   const clarificationsRequestRef = useRef(0)
   const deliverablesRequestRef = useRef(0)
+  const clarificationsInFlightRef = useRef(false)
+  const deliverablesInFlightRef = useRef(false)
   const originalRequestRef = useRef(null)
 
   useEffect(() => {
@@ -138,9 +151,16 @@ function App() {
   }, [])
 
   async function executeAnalyze() {
+    if (analyzeInFlightRef.current) {
+      return
+    }
+    analyzeInFlightRef.current = true
+
     const activeAnalysisId = ++analysisEpochRef.current
     clarificationsRequestRef.current += 1
     deliverablesRequestRef.current += 1
+    clarificationsInFlightRef.current = false
+    deliverablesInFlightRef.current = false
 
     setIsAnalyzing(true)
     setError('')
@@ -154,6 +174,7 @@ function App() {
     setDeliverables(null)
     setDeliverablesError('')
     setCopyState(null)
+    setDownloadState(null)
 
     try {
       const data = await postJsonWithHealthRecovery({
@@ -182,153 +203,102 @@ function App() {
       }
     } finally {
       if (analysisEpochRef.current === activeAnalysisId) {
+        analyzeInFlightRef.current = false
         setIsAnalyzing(false)
       }
     }
   }
 
+  async function runAnalyzeSubmission() {
+    await triggerAnalyzeSubmission({
+      projectRequest,
+      maxLength: MAX_PROJECT_REQUEST_LENGTH,
+      isAnalyzing,
+      inFlightRef: analyzeInFlightRef,
+      hasPendingDiscard: pendingDiscardAction !== null,
+      hasManualBriefEdits: editedBriefText !== null,
+      onRequireDiscardConfirm: () => setPendingDiscardAction('analyze'),
+      onValidationError: (message) => setError(message),
+      executeAnalyze,
+    })
+  }
+
   async function handleSubmit(event) {
     event.preventDefault()
+    await runAnalyzeSubmission()
+  }
 
-    if (isAnalyzing || pendingDiscardAction !== null) {
-      return
-    }
+  async function handleRetryAnalyze() {
+    await runAnalyzeSubmission()
+  }
 
-    if (!projectRequest.trim()) {
-      setError('Please enter or paste a project request before generating a brief.')
-      return
-    }
-
-    if (projectRequest.length > MAX_PROJECT_REQUEST_LENGTH) {
-      setError(
-        `Project request must be ${MAX_PROJECT_REQUEST_LENGTH.toLocaleString()} characters or fewer.`,
-      )
-      return
-    }
-
-    if (editedBriefText !== null) {
-      setPendingDiscardAction('analyze')
-      return
-    }
-
-    await executeAnalyze()
+  function handleSelectSample(sampleId) {
+    selectSampleRequest({
+      sampleId,
+      isBusy: analyzeInFlightRef.current || isAnalyzing || pendingDiscardAction !== null,
+      setProjectRequest,
+      clearValidationError: () => {
+        if (!analysis) {
+          setError('')
+        }
+      },
+    })
   }
 
   async function handleGenerateClarifications() {
-    if (!analysis) {
-      return
-    }
-
-    const activeAnalysisId = analysisEpochRef.current
-    const requestId = ++clarificationsRequestRef.current
-
-    setIsGeneratingClarifications(true)
-    setClarificationsError('')
-
-    try {
-      const data = await postJsonWithHealthRecovery({
-        baseUrl: API_BASE_URL,
-        path: '/api/clarifications',
-        payload: {
-          project_request: analysis.project_request,
-          findings: analysis.findings,
-        },
-        onStatusChange: setBackendStatus,
-      })
-
-      if (
-        analysisEpochRef.current !== activeAnalysisId ||
-        clarificationsRequestRef.current !== requestId
-      ) {
-        return
-      }
-
-      if (!Array.isArray(data?.questions)) {
-        throw new Error(
-          'Unexpected response format returned by /api/clarifications.',
-        )
-      }
-
-      setClarifications(data)
-      setBackendStatus('connected')
-    } catch (err) {
-      if (
-        analysisEpochRef.current === activeAnalysisId &&
-        clarificationsRequestRef.current === requestId
-      ) {
-        setClarificationsError(
-          err.message || 'Failed to generate clarification questions.',
-        )
-      }
-    } finally {
-      if (
-        analysisEpochRef.current === activeAnalysisId &&
-        clarificationsRequestRef.current === requestId
-      ) {
-        setIsGeneratingClarifications(false)
-      }
-    }
+    await executeSectionGeneration({
+      analysis,
+      canGenerate: hasActionableFindings,
+      isGenerating: isGeneratingClarifications,
+      inFlightRef: clarificationsInFlightRef,
+      analysisEpochRef,
+      requestRef: clarificationsRequestRef,
+      endpointPath: '/api/clarifications',
+      responseField: 'questions',
+      fallbackErrorMessage: 'Failed to generate clarification questions.',
+      requestJson: ({ path, payload, onStatusChange }) =>
+        postJsonWithHealthRecovery({
+          baseUrl: API_BASE_URL,
+          path,
+          payload,
+          onStatusChange,
+        }),
+      setIsGenerating: setIsGeneratingClarifications,
+      setError: setClarificationsError,
+      setData: setClarifications,
+      setBackendStatus,
+    })
   }
 
   async function handleGenerateDeliverables() {
-    if (!analysis) {
-      return
-    }
-
-    const activeAnalysisId = analysisEpochRef.current
-    const requestId = ++deliverablesRequestRef.current
-
-    setIsGeneratingDeliverables(true)
-    setDeliverablesError('')
-
-    try {
-      const data = await postJsonWithHealthRecovery({
-        baseUrl: API_BASE_URL,
-        path: '/api/deliverables',
-        payload: {
-          project_request: analysis.project_request,
-          findings: analysis.findings,
-        },
-        onStatusChange: setBackendStatus,
-      })
-
-      if (
-        analysisEpochRef.current !== activeAnalysisId ||
-        deliverablesRequestRef.current !== requestId
-      ) {
-        return
-      }
-
-      if (!Array.isArray(data?.deliverables)) {
-        throw new Error(
-          'Unexpected response format returned by /api/deliverables.',
-        )
-      }
-
-      setDeliverables(data)
-      setBackendStatus('connected')
-    } catch (err) {
-      if (
-        analysisEpochRef.current === activeAnalysisId &&
-        deliverablesRequestRef.current === requestId
-      ) {
-        setDeliverablesError(
-          err.message || 'Failed to generate deliverables checklist.',
-        )
-      }
-    } finally {
-      if (
-        analysisEpochRef.current === activeAnalysisId &&
-        deliverablesRequestRef.current === requestId
-      ) {
-        setIsGeneratingDeliverables(false)
-      }
-    }
+    await executeSectionGeneration({
+      analysis,
+      canGenerate: true,
+      isGenerating: isGeneratingDeliverables,
+      inFlightRef: deliverablesInFlightRef,
+      analysisEpochRef,
+      requestRef: deliverablesRequestRef,
+      endpointPath: '/api/deliverables',
+      responseField: 'deliverables',
+      fallbackErrorMessage: 'Failed to generate deliverables checklist.',
+      requestJson: ({ path, payload, onStatusChange }) =>
+        postJsonWithHealthRecovery({
+          baseUrl: API_BASE_URL,
+          path,
+          payload,
+          onStatusChange,
+        }),
+      setIsGenerating: setIsGeneratingDeliverables,
+      setError: setDeliverablesError,
+      setData: setDeliverables,
+      setBackendStatus,
+    })
   }
 
   function handleBriefChange(nextText) {
     setEditedBriefText(nextText)
     setCopyState(null)
+    setDownloadState(null)
   }
 
   function applyResetBrief() {
@@ -337,6 +307,7 @@ function App() {
     }
     setEditedBriefText(null)
     setCopyState(null)
+    setDownloadState(null)
   }
 
   function handleResetBrief() {
@@ -401,6 +372,7 @@ function App() {
   const briefText = hasManualBriefEdits ? editedBriefText : generatedBrief
 
   async function handleCopyBrief() {
+    setDownloadState(null)
     if (!navigator?.clipboard?.writeText) {
       setCopyState({
         status: 'error',
@@ -421,6 +393,18 @@ function App() {
         message: err?.message || 'Clipboard write permission was denied.',
       })
     }
+  }
+
+  function handleDownloadMarkdown() {
+    setCopyState(null)
+    const result = downloadBriefAsMarkdown({
+      briefText,
+      analysis,
+    })
+    setDownloadState({
+      status: result.ok ? 'success' : 'error',
+      message: result.message,
+    })
   }
 
   const groupedFindings = CLASSIFICATION_ORDER.reduce((acc, classification) => {
@@ -513,6 +497,22 @@ function App() {
               <p className="mt-1 text-sm text-slate-600">
                 Paste the raw message, email, or brief below to analyze what is clear, vague, or missing.
               </p>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium text-slate-500">
+                  Try a sample:
+                </span>
+                {CURATED_SAMPLE_REQUESTS.map((sample) => (
+                  <button
+                    key={sample.id}
+                    type="button"
+                    onClick={() => handleSelectSample(sample.id)}
+                    disabled={isAnalyzing || pendingDiscardAction !== null}
+                    className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:border-slate-300 hover:bg-slate-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {sample.label}
+                  </button>
+                ))}
+              </div>
               <textarea
                 id="project-request"
                 name="project_request"
@@ -571,10 +571,23 @@ function App() {
         {error && (
           <div
             role="alert"
-            className="rounded-xl border border-rose-200 bg-rose-50 px-5 py-4 text-sm text-rose-800"
+            className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-5 py-4 text-sm text-rose-800"
           >
-            <p className="font-semibold">Unable to generate brief</p>
-            <p className="mt-1">{error}</p>
+            <div className="min-w-0 flex-1">
+              <p className="font-semibold">Unable to generate brief</p>
+              <p className="mt-1">{error}</p>
+            </div>
+            {projectRequest.trim().length > 0 &&
+              projectRequest.length <= MAX_PROJECT_REQUEST_LENGTH && (
+                <button
+                  type="button"
+                  onClick={handleRetryAnalyze}
+                  disabled={isAnalyzing || pendingDiscardAction !== null}
+                  className="shrink-0 rounded-md border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-800 transition hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  Retry
+                </button>
+              )}
           </div>
         )}
 
@@ -693,8 +706,10 @@ function App() {
               hasManualEdits={hasManualBriefEdits}
               hasUnresolvedItems={hasUnresolvedItems}
               copyState={copyState}
+              downloadState={downloadState}
               onChange={handleBriefChange}
               onCopy={handleCopyBrief}
+              onDownloadMarkdown={handleDownloadMarkdown}
               onReset={handleResetBrief}
             />
           </div>

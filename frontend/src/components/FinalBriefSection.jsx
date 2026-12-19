@@ -3,8 +3,10 @@ function FinalBriefSection({
   hasManualEdits,
   hasUnresolvedItems,
   copyState,
+  downloadState,
   onChange,
   onCopy,
+  onDownloadMarkdown,
   onReset,
 }) {
   return (
@@ -53,6 +55,14 @@ function FinalBriefSection({
           )}
           <button
             type="button"
+            onClick={onDownloadMarkdown}
+            disabled={!briefText.trim()}
+            className="inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            Download Markdown
+          </button>
+          <button
+            type="button"
             onClick={onCopy}
             disabled={!briefText.trim()}
             className="inline-flex items-center justify-center rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
@@ -79,6 +89,26 @@ function FinalBriefSection({
         >
           <span className="font-semibold">Unable to copy brief: </span>
           {copyState.message}
+        </div>
+      )}
+
+      {downloadState?.status === 'success' && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm font-medium text-emerald-800"
+        >
+          {downloadState.message}
+        </div>
+      )}
+
+      {downloadState?.status === 'error' && (
+        <div
+          role="alert"
+          className="mt-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-800"
+        >
+          <span className="font-semibold">Unable to download brief: </span>
+          {downloadState.message}
         </div>
       )}
 

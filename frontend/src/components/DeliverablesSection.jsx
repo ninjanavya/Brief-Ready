@@ -1,3 +1,8 @@
+import {
+  getPreservedResultsRetryHint,
+  resolveSectionDisplayState,
+} from '../utils/sectionGeneration.js'
+
 const STATUS_STYLES = {
   Confirmed: {
     badgeClass: 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-600/20',
@@ -20,6 +25,11 @@ function DeliverablesSection({
   onGenerate,
 }) {
   const items = deliverables?.deliverables ?? null
+  const display = resolveSectionDisplayState({
+    items,
+    isLoading,
+    error,
+  })
   const confirmedCount = items
     ? items.filter((item) => !item.requires_confirmation && item.status === 'Confirmed').length
     : 0
@@ -46,7 +56,7 @@ function DeliverablesSection({
         <button
           type="button"
           onClick={onGenerate}
-          disabled={isLoading}
+          disabled={display.buttonDisabled}
           className="inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
         >
           {isLoading ? (
@@ -77,17 +87,39 @@ function DeliverablesSection({
         </div>
       )}
 
-      {error && (
+      {display.showError && (
         <div
           role="alert"
-          className="mt-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+          className="mt-4 flex flex-wrap items-start justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
         >
-          <p className="font-semibold">Unable to generate deliverables checklist</p>
-          <p className="mt-1">{error}</p>
+          <div className="min-w-0 flex-1">
+            <p className="font-semibold">Unable to generate deliverables checklist</p>
+            <p className="mt-1">{error}</p>
+            <p className="mt-1 text-xs text-rose-700">
+              {getPreservedResultsRetryHint({
+                sectionName: 'deliverables checklist',
+                hasExistingItems: display.hasExistingItems,
+              })}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onGenerate}
+            disabled={display.buttonDisabled}
+            className="shrink-0 rounded-md border border-rose-300 bg-white px-3 py-1.5 text-xs font-semibold text-rose-800 transition hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            Retry
+          </button>
         </div>
       )}
 
-      {items && items.length > 0 && (
+      {display.showEmpty && (
+        <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-700">
+          No deliverables were generated for these findings.
+        </div>
+      )}
+
+      {display.showItems && (
         <div className="mt-5 space-y-4">
           <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
             <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-emerald-700 ring-1 ring-inset ring-emerald-600/20">

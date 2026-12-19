@@ -1447,6 +1447,580 @@ class AnalysisPrecisionPromptAndValidationTests(unittest.TestCase):
             by_req["Anonymous access without registering"].classification,
             "Unclear",
         )
+        # Verify separate, minimal, non-overlapping exact quotes across split capabilities and policies.
+        verified_quotes = [f.supporting_quote for f in res.findings if f.supporting_quote]
+        self.assertEqual(len(verified_quotes), 5)
+        self.assertNotIn("anonymously without registering", by_req["Browse full product catalog"].supporting_quote)
+        self.assertNotIn("anonymously without registering", by_req["Checkout functionality"].supporting_quote)
+
+    def test_prompt_includes_conflict_decomposition_principle_preserving_safeguards(self):
+        prompt_text = analysis.ANALYSIS_SYSTEM_INSTRUCTION.lower()
+        for phrase in (
+            "extract each independently committed capability as a separate finding",
+            "use the smallest exact supporting quote for each capability",
+            "isolate only the genuinely conflicting condition or policy as unclear",
+            "do not combine multiple independent capabilities into one unclear finding",
+            "do not classify a capability as confirmed if its own existence or commitment is uncertain",
+        ):
+            self.assertIn(phrase, prompt_text)
+        # Safeguards preserved.
+        self.assertIn("must be an exact, verbatim substring", prompt_text)
+        self.assertIn("never classify explicitly excluded or out-of-scope features", prompt_text)
+        self.assertIn("never classify future-phase", prompt_text)
+
+    def test_genuinely_ambiguous_capability_never_auto_promoted_and_safeguards_hold(self):
+        request = (
+            "Build a specialty coffee store where customers must create an account before viewing products, "
+            "yet anyone can browse the full catalog and check out completely anonymously without registering. "
+            "Do not build a mobile app."
+        )
+        # Even if an Unclear finding spans multiple uncertain/conflicting concepts, deterministic validation
+        # must NEVER auto-promote it to Confirmed, and invalid/exclusion safeguards stay enforced.
+        payload = json.dumps(
+            {
+                "findings": [
+                    {
+                        "requirement": "Browse full catalog anonymously without registering",
+                        "classification": "Unclear",
+                        "supporting_quote": "anyone can browse the full catalog and check out completely anonymously without registering",
+                        "explanation": "Uncertain/conflicting access policy.",
+                    },
+                    {
+                        "requirement": "Maybe add wholesale portal",
+                        "classification": "Unclear",
+                        "supporting_quote": "check out",
+                        "explanation": "Uncertain capability commitment.",
+                    },
+                    {
+                        "requirement": "Mobile app",
+                        "classification": "Confirmed",
+                        "supporting_quote": "Do not build a mobile app.",
+                        "explanation": "Explicit exclusion leaked as Confirmed.",
+                    },
+                ]
+            }
+        )
+        res = analysis.validate_analysis_response(payload, request)
+        self.assertEqual(res.findings[0].classification, "Unclear")
+        self.assertEqual(res.findings[1].classification, "Unclear")
+        self.assertEqual(res.findings[2].classification, "Unclear")
+        self.assertIn("explicit scope exclusion", res.findings[2].explanation.lower())
+        self.assertTrue(
+            all(f.classification != "Confirmed" for f in res.findings),
+            "Deterministic validation must never auto-promote Unclear findings to Confirmed.",
+        )
+
+        # Case-sensitive quote validation must still reject mismatched quotes.
+        bad_case_payload = json.dumps(
+            {
+                "findings": [
+                    {
+                        "requirement": "Browse catalog",
+                        "classification": "Confirmed",
+                        "supporting_quote": "Browse the full catalog",
+                        "explanation": "Wrong casing.",
+                    }
+                ]
+            }
+        )
+        with self.assertRaises(analysis.AnalysisValidationError):
+            analysis.validate_analysis_response(bad_case_payload, request)
+
+    @staticmethod
+    def _assert_disjoint_verified_spans(testcase, request: str, findings: list[analysis.RequirementFinding]) -> None:
+        """Assert every verified finding has a unique non-overlapping [start, end) span in request."""
+        spans: list[tuple[int, int, str]] = []
+        for finding in findings:
+            if finding.classification == "Missing" or finding.evidence_status == "unverified":
+                continue
+            quote = finding.supporting_quote
+            testcase.assertIsInstance(quote, str)
+            testcase.assertIn(quote, request)
+            start = request.index(quote)
+            end = start + len(quote)
+            for prev_start, prev_end, prev_req in spans:
+                testcase.assertFalse(
+                    start < prev_end and prev_start < end,
+                    f"Overlapping spans between {prev_req!r} and {finding.requirement!r}",
+                )
+            spans.append((start, end, finding.requirement))
+
+    def test_conflict_01_conflicting_navigation_both_unclear_and_quotes_disjoint(self):
+        request = (
+            "Build a one-page website for our law firm with five separate pages for "
+            "Practice Areas, Attorneys, Case Results, Blog, and Contact. Include no navigation menu, "
+            "while letting visitors easily navigate between all pages from a top bar."
+        )
+        prompt_lower = analysis.ANALYSIS_SYSTEM_INSTRUCTION.lower()
+        self.assertIn(
+            'quote "one-page" not "one-page website"',
+            prompt_lower,
+        )
+        self.assertIn(
+            'never mark either conflicting navigation rule confirmed',
+            prompt_lower,
+        )
+
+        mock_payload = json.dumps(
+            {
+                "findings": [
+                    {
+                        "requirement": "Law firm website",
+                        "classification": "Confirmed",
+                        "supporting_quote": "website for our law firm",
+                        "explanation": "Core site domain is clearly stated.",
+                    },
+                    {
+                        "requirement": "Practice Areas content",
+                        "classification": "Confirmed",
+                        "supporting_quote": "Practice Areas",
+                        "explanation": "Explicit content area.",
+                    },
+                    {
+                        "requirement": "Attorneys content",
+                        "classification": "Confirmed",
+                        "supporting_quote": "Attorneys",
+                        "explanation": "Explicit content area.",
+                    },
+                    {
+                        "requirement": "Case Results content",
+                        "classification": "Confirmed",
+                        "supporting_quote": "Case Results",
+                        "explanation": "Explicit content area.",
+                    },
+                    {
+                        "requirement": "Blog content",
+                        "classification": "Confirmed",
+                        "supporting_quote": "Blog",
+                        "explanation": "Explicit content area.",
+                    },
+                    {
+                        "requirement": "Contact content",
+                        "classification": "Confirmed",
+                        "supporting_quote": "Contact",
+                        "explanation": "Explicit content area.",
+                    },
+                    {
+                        "requirement": "One-page architecture",
+                        "classification": "Unclear",
+                        "supporting_quote": "one-page",
+                        "explanation": "Conflicts with requesting five separate pages.",
+                    },
+                    {
+                        "requirement": "Five separate pages",
+                        "classification": "Unclear",
+                        "supporting_quote": "five separate pages",
+                        "explanation": "Conflicts with requesting a one-page site.",
+                    },
+                    {
+                        "requirement": "No navigation menu",
+                        "classification": "Unclear",
+                        "supporting_quote": "no navigation menu",
+                        "explanation": "Conflicts with navigating via a top bar.",
+                    },
+                    {
+                        "requirement": "Top bar navigation across all pages",
+                        "classification": "Unclear",
+                        "supporting_quote": "navigate between all pages from a top bar",
+                        "explanation": "Conflicts with having no navigation menu.",
+                    },
+                ]
+            }
+        )
+        with patch.object(
+            analysis,
+            "generate_structured_json",
+            return_value=(mock_payload, "gemini-2.5-flash"),
+        ):
+            res = analysis.analyze_project_request(request)
+
+        by_req = {f.requirement: f for f in res.findings}
+        self.assertEqual(by_req["Law firm website"].classification, "Confirmed")
+        self.assertEqual(by_req["One-page architecture"].supporting_quote, "one-page")
+        self.assertEqual(by_req["No navigation menu"].classification, "Unclear")
+        self.assertEqual(by_req["Top bar navigation across all pages"].classification, "Unclear")
+        self._assert_disjoint_verified_spans(self, request, res.findings)
+
+    def test_conflict_02_separates_checkout_and_preserves_anonymous_policy_boundaries(self):
+        request = (
+            "Create a specialty coffee store where customers must create an account before viewing products, "
+            "yet anyone can browse the full catalog and check out completely anonymously without registering. "
+            "Also require the app to work 100% offline with zero internet servers while syncing live inventory "
+            "in real time across devices."
+        )
+        self.assertIn(
+            '"completely anonymously without registering"',
+            analysis.ANALYSIS_SYSTEM_INSTRUCTION.lower(),
+        )
+
+        mock_payload = json.dumps(
+            {
+                "findings": [
+                    {
+                        "requirement": "Specialty coffee store",
+                        "classification": "Confirmed",
+                        "supporting_quote": "specialty coffee store",
+                        "explanation": "Core store domain.",
+                    },
+                    {
+                        "requirement": "Product catalog browsing",
+                        "classification": "Confirmed",
+                        "supporting_quote": "browse the full catalog",
+                        "explanation": "Committed functional capability.",
+                    },
+                    {
+                        "requirement": "Checkout functionality",
+                        "classification": "Confirmed",
+                        "supporting_quote": "check out",
+                        "explanation": "Committed functional capability.",
+                    },
+                    {
+                        "requirement": "Account required before viewing products",
+                        "classification": "Unclear",
+                        "supporting_quote": "must create an account before viewing products",
+                        "explanation": "Conflicts with anonymous access without registration.",
+                    },
+                    {
+                        "requirement": "Completely anonymous access without registering",
+                        "classification": "Unclear",
+                        "supporting_quote": "completely anonymously without registering",
+                        "explanation": "Conflicts with mandatory account creation.",
+                    },
+                    {
+                        "requirement": "100% offline operation",
+                        "classification": "Unclear",
+                        "supporting_quote": "100% offline with zero internet servers",
+                        "explanation": "Conflicts with live cross-device syncing.",
+                    },
+                    {
+                        "requirement": "Real-time cross-device inventory syncing",
+                        "classification": "Unclear",
+                        "supporting_quote": "syncing live inventory in real time across devices",
+                        "explanation": "Conflicts with offline-only operation.",
+                    },
+                ]
+            }
+        )
+        with patch.object(
+            analysis,
+            "generate_structured_json",
+            return_value=(mock_payload, "gemini-2.5-flash"),
+        ):
+            res = analysis.analyze_project_request(request)
+
+        by_req = {f.requirement: f for f in res.findings}
+        self.assertEqual(by_req["Product catalog browsing"].classification, "Confirmed")
+        self.assertEqual(by_req["Product catalog browsing"].supporting_quote, "browse the full catalog")
+        self.assertEqual(by_req["Checkout functionality"].classification, "Confirmed")
+        self.assertEqual(by_req["Checkout functionality"].supporting_quote, "check out")
+        self.assertEqual(
+            by_req["Completely anonymous access without registering"].classification,
+            "Unclear",
+        )
+        self.assertEqual(
+            by_req["Completely anonymous access without registering"].supporting_quote,
+            "completely anonymously without registering",
+        )
+        self._assert_disjoint_verified_spans(self, request, res.findings)
+
+    def test_prompt_guides_missing_context_without_blind_generic_checklist(self):
+        prompt_lower = analysis.ANALYSIS_SYSTEM_INSTRUCTION.lower()
+        for phrase in (
+            "for missing findings, supporting_quote must be null",
+            "do not blindly apply a generic checklist across unrelated requests",
+            "never duplicate details already stated in project_request",
+            "existing platform, cms, framework, or technology stack",
+            "domain-specific operational constraints",
+            "notification/confirmation delivery method",
+            "project timeline and project budget",
+        ):
+            self.assertIn(phrase, prompt_lower)
+        # Preserve existing safeguards.
+        self.assertIn("extract each independently committed capability as a separate finding", prompt_lower)
+        self.assertIn("never classify future-phase", prompt_lower)
+        self.assertIn("never classify explicitly excluded or out-of-scope features", prompt_lower)
+
+    def test_missing_03_modifies_existing_site_missing_context_and_null_quotes(self):
+        request = (
+            "Add an online table booking system to our existing restaurant site so diners can pick a date, "
+            "time, and party size. In a future phase, we might add VIP waitlists. Do not build a mobile app."
+        )
+        mock_payload = json.dumps(
+            {
+                "findings": [
+                    {
+                        "requirement": "Online table booking system",
+                        "classification": "Confirmed",
+                        "supporting_quote": "online table booking system",
+                        "explanation": "Requested new feature.",
+                    },
+                    {
+                        "requirement": "Integration into existing restaurant site",
+                        "classification": "Confirmed",
+                        "supporting_quote": "existing restaurant site",
+                        "explanation": "Modifies an existing website.",
+                    },
+                    {
+                        "requirement": "Date, time, and party size selection",
+                        "classification": "Confirmed",
+                        "supporting_quote": "pick a date, time, and party size",
+                        "explanation": "Explicit reservation inputs.",
+                    },
+                    {
+                        "requirement": "VIP waitlists",
+                        "classification": "Confirmed",
+                        "supporting_quote": "VIP waitlists",
+                        "explanation": "Added feature.",
+                    },
+                    {
+                        "requirement": "Mobile app",
+                        "classification": "Confirmed",
+                        "supporting_quote": "Do not build a mobile app.",
+                        "explanation": "Mentioned mobile app.",
+                    },
+                    {
+                        "requirement": "Existing website platform and technology stack",
+                        "classification": "Missing",
+                        "supporting_quote": None,
+                        "explanation": "Existing CMS, framework, or hosting is unspecified.",
+                    },
+                    {
+                        "requirement": "Table capacity and availability rules",
+                        "classification": "Missing",
+                        "supporting_quote": None,
+                        "explanation": "Seating limits, opening hours, and slot rules are missing.",
+                    },
+                    {
+                        "requirement": "Reservation confirmation method",
+                        "classification": "Missing",
+                        "supporting_quote": None,
+                        "explanation": "Confirmation delivery (on-screen, email, or SMS) is missing.",
+                    },
+                    {
+                        "requirement": "Project timeline",
+                        "classification": "Missing",
+                        "supporting_quote": None,
+                        "explanation": "Target launch date is not stated.",
+                    },
+                    {
+                        "requirement": "Project budget",
+                        "classification": "Missing",
+                        "supporting_quote": None,
+                        "explanation": "Project budget is not stated.",
+                    },
+                ]
+            }
+        )
+
+        with patch.object(
+            analysis,
+            "generate_structured_json",
+            return_value=(mock_payload, "gemini-2.5-flash"),
+        ) as mock_gen:
+            res = analysis.analyze_project_request(request)
+
+        self.assertEqual(mock_gen.call_count, 1)
+        by_req = {f.requirement: f for f in res.findings}
+
+        # Confirmed capabilities remain verified with exact quotes; future/exclusion items downgrade to Unclear.
+        for req_name in (
+            "Online table booking system",
+            "Integration into existing restaurant site",
+            "Date, time, and party size selection",
+        ):
+            self.assertEqual(by_req[req_name].classification, "Confirmed")
+            self.assertEqual(by_req[req_name].evidence_status, "verified")
+            self.assertIn(by_req[req_name].supporting_quote, request)
+
+        self.assertEqual(by_req["VIP waitlists"].classification, "Unclear")
+        self.assertEqual(by_req["Mobile app"].classification, "Unclear")
+        self.assertIn("explicit scope exclusion", by_req["Mobile app"].explanation.lower())
+
+        # All five Missing context items stay Missing with supporting_quote=None.
+        missing_names = (
+            "Existing website platform and technology stack",
+            "Table capacity and availability rules",
+            "Reservation confirmation method",
+            "Project timeline",
+            "Project budget",
+        )
+        for req_name in missing_names:
+            self.assertEqual(by_req[req_name].classification, "Missing")
+            self.assertIsNone(by_req[req_name].supporting_quote)
+            self.assertEqual(by_req[req_name].evidence_status, "verified")
+
+        # Persistent non-null quote on Missing triggers 1 semantic repair and falls back to Unclear/unverified safely.
+        bad_missing_payload = json.dumps(
+            {
+                "findings": [
+                    {
+                        "requirement": "Online table booking system",
+                        "classification": "Confirmed",
+                        "supporting_quote": "online table booking system",
+                        "explanation": "Requested new feature.",
+                    },
+                    {
+                        "requirement": "Existing website platform and technology stack",
+                        "classification": "Missing",
+                        "supporting_quote": "existing restaurant site",
+                        "explanation": "Platform is missing.",
+                    },
+                ]
+            }
+        )
+        with patch.object(
+            analysis,
+            "generate_structured_json",
+            side_effect=[
+                (bad_missing_payload, "gemini-2.5-flash"),
+                (bad_missing_payload, "gemini-2.5-flash"),
+            ],
+        ) as mock_repair_gen:
+            repaired_res = analysis.analyze_project_request(request)
+
+        self.assertEqual(mock_repair_gen.call_count, 2)
+        self.assertEqual(repaired_res.findings[0].classification, "Confirmed")
+        self.assertEqual(repaired_res.findings[1].classification, "Unclear")
+        self.assertIsNone(repaired_res.findings[1].supporting_quote)
+        self.assertEqual(repaired_res.findings[1].evidence_status, "unverified")
+
+    def test_rule7_distinguishes_existing_platform_availability_rules_and_pos_integration(self):
+        prompt_lower = analysis.ANALYSIS_SYSTEM_INSTRUCTION.lower()
+        for phrase in (
+            "existing site's existing platform, cms, framework, or technology stack constraints from the new feature's integration mechanism",
+            "technical integration with pos, seating, or management software",
+            "capacity, opening hours, slot duration, booking limits, and availability calculation",
+            "extracting only details relevant to the requested workflow",
+            "established elsewhere, or covered by another finding",
+        ):
+            self.assertIn(phrase, prompt_lower)
+
+        request = (
+            "Add an online table booking system to our existing restaurant site so diners can pick a date, "
+            "time, and party size."
+        )
+        mock_payload = json.dumps(
+            {
+                "findings": [
+                    {
+                        "requirement": "Online table booking system",
+                        "classification": "Confirmed",
+                        "supporting_quote": "online table booking system",
+                        "explanation": "Explicit booking feature requested.",
+                    },
+                    {
+                        "requirement": "Existing restaurant site integration",
+                        "classification": "Confirmed",
+                        "supporting_quote": "existing restaurant site",
+                        "explanation": "Integrates into an existing website.",
+                    },
+                    {
+                        "requirement": "Existing website platform and technology stack",
+                        "classification": "Missing",
+                        "supporting_quote": None,
+                        "explanation": "The CMS, framework, and hosting of the existing restaurant site are unspecified.",
+                    },
+                    {
+                        "requirement": "Booking integration mechanism",
+                        "classification": "Missing",
+                        "supporting_quote": None,
+                        "explanation": "Custom build vs. third-party widget integration for the new feature is unspecified.",
+                    },
+                    {
+                        "requirement": "Table capacity and availability rules",
+                        "classification": "Missing",
+                        "supporting_quote": None,
+                        "explanation": "Seating capacity, opening hours, slot duration, and booking limits are missing.",
+                    },
+                    {
+                        "requirement": "POS and seating software integration",
+                        "classification": "Missing",
+                        "supporting_quote": None,
+                        "explanation": "Whether bookings sync with restaurant POS or seating management software is unspecified.",
+                    },
+                ]
+            }
+        )
+        with patch.object(
+            analysis,
+            "generate_structured_json",
+            return_value=(mock_payload, "gemini-2.5-flash"),
+        ):
+            res = analysis.analyze_project_request(request)
+
+        missing = [f for f in res.findings if f.classification == "Missing"]
+        self.assertEqual(
+            [f.requirement for f in missing],
+            [
+                "Existing website platform and technology stack",
+                "Booking integration mechanism",
+                "Table capacity and availability rules",
+                "POS and seating software integration",
+            ],
+        )
+        for item in missing:
+            self.assertIsNone(item.supporting_quote)
+            self.assertEqual(item.evidence_status, "verified")
+
+    def test_already_specified_platform_availability_and_budget_not_emitted_as_missing(self):
+        request = (
+            "Add an online table booking widget to our existing WordPress restaurant site. "
+            "Restaurant hours are 5pm-10pm with 90-minute slots, max 40 seats, and Toast POS sync. "
+            "Confirmations go by email, launch is June 1, and budget is $3,000."
+        )
+        mock_payload = json.dumps(
+            {
+                "findings": [
+                    {
+                        "requirement": "Online table booking widget",
+                        "classification": "Confirmed",
+                        "supporting_quote": "online table booking widget",
+                        "explanation": "Integration mechanism is explicitly stated.",
+                    },
+                    {
+                        "requirement": "Existing WordPress site",
+                        "classification": "Confirmed",
+                        "supporting_quote": "existing WordPress restaurant site",
+                        "explanation": "Existing CMS/platform is explicitly stated.",
+                    },
+                    {
+                        "requirement": "Availability hours, slot duration, and seat capacity",
+                        "classification": "Confirmed",
+                        "supporting_quote": "5pm-10pm with 90-minute slots, max 40 seats",
+                        "explanation": "Operational availability rules are explicitly provided.",
+                    },
+                    {
+                        "requirement": "Toast POS integration",
+                        "classification": "Confirmed",
+                        "supporting_quote": "Toast POS sync",
+                        "explanation": "POS software sync is explicitly specified.",
+                    },
+                    {
+                        "requirement": "Email confirmations",
+                        "classification": "Confirmed",
+                        "supporting_quote": "Confirmations go by email",
+                        "explanation": "Confirmation delivery method is explicitly stated.",
+                    },
+                    {
+                        "requirement": "Project timeline and budget",
+                        "classification": "Confirmed",
+                        "supporting_quote": "launch is June 1, and budget is $3,000",
+                        "explanation": "Timeline and budget are explicitly stated.",
+                    },
+                ]
+            }
+        )
+        with patch.object(
+            analysis,
+            "generate_structured_json",
+            return_value=(mock_payload, "gemini-2.5-flash"),
+        ):
+            res = analysis.analyze_project_request(request)
+
+        self.assertEqual(len(res.findings), 6)
+        self.assertTrue(all(f.classification == "Confirmed" for f in res.findings))
+        self.assertFalse(any(f.classification == "Missing" for f in res.findings))
+        self._assert_disjoint_verified_spans(self, request, res.findings)
 
     def test_clear_02_domain_and_tricky_02_atomic_tech_findings_preserved_with_exact_quotes(self):
         request = (

@@ -1211,6 +1211,69 @@ class GeminiResilienceAndErrorMappingTests(unittest.TestCase):
                 self.assertIn("RuntimeError", joined_logs)
                 self.assertIn("secret_module.py", joined_logs)
 
+    def test_transient_503_and_429_map_to_http_503_with_retry_after_header(self):
+        err_503 = ServerError(
+            503,
+            {"error": {"code": 503, "status": "UNAVAILABLE", "message": "raw-capacity"}},
+        )
+        fake_client = MagicMock()
+        fake_client.models.generate_content.side_effect = [err_503] * 5
+        with patch.object(gemini_client, "get_gemini_client", return_value=fake_client), \
+             patch.object(gemini_client.random, "uniform", return_value=1.0), \
+             patch.object(gemini_client.time, "sleep"):
+            with self.assertRaises(gemini_client.GeminiTransientError) as transient_ctx:
+                gemini_client.generate_text("hello")
+        self.assertIsInstance(transient_ctx.exception, gemini_client.GeminiServiceError)
+        self.assertEqual(fake_client.models.generate_content.call_count, 5)
+
+        ai_rate_limiter.reset()
+        self.addCleanup(ai_rate_limiter.reset)
+        client = TestClient(main.app)
+        base_finding = {
+            "requirement": "Portfolio website",
+            "classification": "Confirmed",
+            "supporting_quote": "portfolio",
+            "explanation": "Explicitly stated.",
+        }
+        unclear_finding = {
+            "requirement": "Modern styling",
+            "classification": "Unclear",
+            "supporting_quote": "modern",
+            "explanation": "Styling details missing.",
+        }
+
+        with patch.object(
+            main,
+            "generate_clarifications",
+            side_effect=transient_ctx.exception,
+        ):
+            clar_resp = client.post(
+                "/api/clarifications",
+                json={
+                    "project_request": "Build a modern portfolio site",
+                    "findings": [base_finding, unclear_finding],
+                },
+            )
+        self.assertEqual(clar_resp.status_code, 503)
+        self.assertEqual(clar_resp.headers.get("retry-after"), "5")
+        self.assertIn("temporarily unavailable", clar_resp.json()["detail"].lower())
+
+        with patch.object(
+            main,
+            "generate_deliverables",
+            side_effect=transient_ctx.exception,
+        ):
+            deliv_resp = client.post(
+                "/api/deliverables",
+                json={
+                    "project_request": "Build a modern portfolio site",
+                    "findings": [base_finding],
+                },
+            )
+        self.assertEqual(deliv_resp.status_code, 503)
+        self.assertEqual(deliv_resp.headers.get("retry-after"), "5")
+        self.assertIn("temporarily unavailable", deliv_resp.json()["detail"].lower())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,7 @@ MAX_UNAVAILABLE_RETRY_DELAY_SECONDS = 8.0
 UNAVAILABLE_JITTER_FACTOR_MIN = 0.75
 UNAVAILABLE_JITTER_FACTOR_MAX = 1.25
 MAX_UNAVAILABLE_TOTAL_SLEEP_SECONDS = 12.0
-MAX_RETRY_WALL_TIME_SECONDS = 55.0
+MAX_RETRY_WALL_TIME_SECONDS = 50.0
 TRANSIENT_STATUS_CODES = frozenset({429, 503})
 TRANSIENT_ERROR_STATUSES = frozenset({"UNAVAILABLE", "RESOURCE_EXHAUSTED"})
 TIMEOUT_EXCEPTIONS = (httpx2.TimeoutException, requests.exceptions.Timeout, TimeoutError)
@@ -48,6 +48,10 @@ class GeminiTimeoutError(RuntimeError):
 
 class GeminiServiceError(RuntimeError):
     """Raised when Gemini fails due to upstream API or network transport errors."""
+
+
+class GeminiTransientError(GeminiServiceError):
+    """Raised when Gemini fails transiently due to capacity overload or rate limiting."""
 
 
 def get_gemini_api_key() -> str | None:
@@ -133,12 +137,12 @@ def _to_safe_api_exception(exc: APIError) -> RuntimeError:
             "AI service authentication or permission error. Please contact the administrator."
         )
     if exc.code == 429 or status == "RESOURCE_EXHAUSTED":
-        return GeminiServiceError(
-            "The AI service is temporarily rate-limited. Please wait a moment and try again."
+        return GeminiTransientError(
+            "The AI service is temporarily rate-limited. Please wait a few seconds and try again."
         )
-    if exc.code == 503 or status == "UNAVAILABLE":
-        return GeminiServiceError(
-            "The AI service is temporarily unavailable due to high demand. Please try again shortly."
+    if _is_unavailable_api_error(exc):
+        return GeminiTransientError(
+            "The AI service is temporarily unavailable due to high demand. Please wait a few seconds and try again."
         )
     return GeminiServiceError(
         "The AI service encountered an error while processing your request. Please try again."

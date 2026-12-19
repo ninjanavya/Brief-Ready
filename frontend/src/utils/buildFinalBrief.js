@@ -180,3 +180,175 @@ export function buildFinalBrief({ analysis, clarifications, deliverables }) {
     deliverablesSection,
   ].join('\n\n')
 }
+
+const WINDOWS_RESERVED_BASENAMES = new Set([
+  'con',
+  'prn',
+  'aux',
+  'nul',
+  'com1',
+  'com2',
+  'com3',
+  'com4',
+  'com5',
+  'com6',
+  'com7',
+  'com8',
+  'com9',
+  'lpt1',
+  'lpt2',
+  'lpt3',
+  'lpt4',
+  'lpt5',
+  'lpt6',
+  'lpt7',
+  'lpt8',
+  'lpt9',
+])
+
+const DEFAULT_BRIEF_BASENAME = 'project-brief'
+const MAX_FILENAME_BASENAME_LENGTH = 60
+
+export function sanitizeMarkdownFilename(title, fallbackBasename = DEFAULT_BRIEF_BASENAME) {
+  const safeFallback =
+    typeof fallbackBasename === 'string' && /^[a-z0-9-]+$/i.test(fallbackBasename)
+      ? fallbackBasename.toLowerCase()
+      : DEFAULT_BRIEF_BASENAME
+
+  const raw = typeof title === 'string' ? title : ''
+  const withoutExtension = raw.replace(/\.md$/i, '')
+  const normalizedSlug = withoutExtension
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, MAX_FILENAME_BASENAME_LENGTH)
+    .replace(/-+$/g, '')
+
+  const basename =
+    !normalizedSlug || WINDOWS_RESERVED_BASENAMES.has(normalizedSlug)
+      ? safeFallback
+      : normalizedSlug
+
+  return `${basename}.md`
+}
+
+export function deriveBriefTitle({ analysis, briefText } = {}) {
+  if (typeof briefText === 'string') {
+    const h1Match = briefText.match(/^\s*#\s+([^\r\n]+)$/m)
+    if (h1Match?.[1]?.trim()) {
+      return h1Match[1].trim()
+    }
+  }
+
+  const findings = Array.isArray(analysis?.findings) ? analysis.findings : []
+  const confirmed = findings.find(
+    (item) =>
+      item?.classification === 'Confirmed' &&
+      typeof item?.requirement === 'string' &&
+      item.requirement.trim().length > 0,
+  )
+  if (confirmed) {
+    return confirmed.requirement.trim()
+  }
+
+  const nonExcludedUnclear = findings.find(
+    (item) =>
+      item?.classification === 'Unclear' &&
+      !isExplicitExclusionFinding(item) &&
+      typeof item?.requirement === 'string' &&
+      item.requirement.trim().length > 0,
+  )
+  if (nonExcludedUnclear) {
+    return nonExcludedUnclear.requirement.trim()
+  }
+
+  return DEFAULT_BRIEF_BASENAME
+}
+
+export function downloadBriefAsMarkdown({
+  briefText,
+  analysis = null,
+  filename = null,
+  BlobImpl = globalThis.Blob,
+  urlApi = globalThis.URL,
+  doc = globalThis.document,
+  scheduleRevoke = (fn) => setTimeout(fn, 1000),
+} = {}) {
+  if (typeof briefText !== 'string' || !briefText.trim()) {
+    return {
+      ok: false,
+      filename: null,
+      message: 'Final brief is empty.',
+    }
+  }
+
+  if (
+    typeof BlobImpl !== 'function' ||
+    typeof urlApi?.createObjectURL !== 'function' ||
+    typeof doc?.createElement !== 'function' ||
+    !doc?.body
+  ) {
+    return {
+      ok: false,
+      filename: null,
+      message: 'Markdown download is not available in this browser context.',
+    }
+  }
+
+  const resolvedFilename =
+    typeof filename === 'string' && filename.trim()
+      ? sanitizeMarkdownFilename(filename)
+      : sanitizeMarkdownFilename(deriveBriefTitle({ analysis, briefText }))
+
+  const blob = new BlobImpl([briefText], {
+    type: 'text/markdown;charset=utf-8',
+  })
+  const objectUrl = urlApi.createObjectURL(blob)
+  let anchor = null
+  let cleanupScheduled = false
+
+  try {
+    anchor = doc.createElement('a')
+    anchor.href = objectUrl
+    anchor.download = resolvedFilename
+    if (anchor.style) {
+      anchor.style.display = 'none'
+    }
+    doc.body.appendChild(anchor)
+    anchor.click()
+
+    if (typeof urlApi.revokeObjectURL === 'function') {
+      scheduleRevoke(() => {
+        urlApi.revokeObjectURL(objectUrl)
+      })
+      cleanupScheduled = true
+    }
+
+    return {
+      ok: true,
+      filename: resolvedFilename,
+      message: `Downloaded ${resolvedFilename}.`,
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      filename: resolvedFilename,
+      message: err?.message || 'Could not initiate Markdown download.',
+    }
+  } finally {
+    if (anchor && typeof anchor.remove === 'function') {
+      anchor.remove()
+    } else if (anchor && typeof doc.body.removeChild === 'function') {
+      try {
+        doc.body.removeChild(anchor)
+      } catch {
+        // Ignore if already detached.
+      }
+    }
+    if (!cleanupScheduled && typeof urlApi.revokeObjectURL === 'function') {
+      urlApi.revokeObjectURL(objectUrl)
+    }
+  }
+}
