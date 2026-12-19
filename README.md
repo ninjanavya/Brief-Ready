@@ -151,6 +151,18 @@ Brief Ready/
             └── sectionGeneration.test.js
 ```
 
+
+## Clone the Repository
+
+Make sure Git is installed, then run:
+
+```bash
+git clone https://github.com/ninjanavya/Brief-Ready.git
+cd Brief-Ready
+```
+
+After cloning, follow the Local Setup Instructions below to configure the Gemini API key and run the backend and frontend locally.
+
 ## Local Setup Instructions
 
 Run the backend and frontend in two separate terminals from the repository root (`Brief Ready/`).
