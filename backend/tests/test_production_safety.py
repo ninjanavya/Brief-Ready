@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,13 @@ import deliverables  # noqa: E402
 import gemini_client  # noqa: E402
 import main  # noqa: E402
 from prompt_utils import delimit_untrusted_block  # noqa: E402
-from rate_limiter import SlidingWindowRateLimiter, ai_rate_limiter  # noqa: E402
+import rate_limiter  # noqa: E402
+from rate_limiter import (  # noqa: E402
+    AIRateLimiter,
+    SlidingWindowRateLimiter,
+    ai_rate_limiter,
+    get_client_ip,
+)
 
 
 class PromptInjectionAndValidationTests(unittest.TestCase):
@@ -1273,6 +1280,413 @@ class GeminiResilienceAndErrorMappingTests(unittest.TestCase):
         self.assertEqual(deliv_resp.status_code, 503)
         self.assertEqual(deliv_resp.headers.get("retry-after"), "5")
         self.assertIn("temporarily unavailable", deliv_resp.json()["detail"].lower())
+
+
+class RateLimiterQuotaHardeningTests(unittest.TestCase):
+    """Verify IP validation, shared 60/60s global cap, bounded storage, and concurrency safety."""
+
+    def setUp(self):
+        ai_rate_limiter.reset()
+        self.addCleanup(ai_rate_limiter.reset)
+
+    def test_valid_and_invalid_forwarded_ip_handling(self):
+        valid_ipv4_req = SimpleNamespace(
+            headers={"x-forwarded-for": "203.0.113.9, 10.0.0.1"},
+            client=SimpleNamespace(host="127.0.0.1"),
+        )
+        self.assertEqual(get_client_ip(valid_ipv4_req), "203.0.113.9")
+
+        # IPv6 addresses are normalized canonically so formatting variants share one bucket.
+        valid_ipv6_req = SimpleNamespace(
+            headers={"x-forwarded-for": "2001:0db8:0000::1, 10.0.0.1"},
+            client=SimpleNamespace(host="127.0.0.1"),
+        )
+        self.assertEqual(get_client_ip(valid_ipv6_req), "2001:db8::1")
+
+        # Invalid leftmost X-Forwarded-For candidates fall back safely to request.client.host.
+        for bad_header in (
+            "spoofed-bucket-1",
+            "1.2.3.4:8080",
+            "not-an-ip, 203.0.113.9",
+            ", 203.0.113.9",
+            "999.999.999.999",
+        ):
+            bad_req = SimpleNamespace(
+                headers={"x-forwarded-for": bad_header},
+                client=SimpleNamespace(host="198.51.100.42"),
+            )
+            self.assertEqual(get_client_ip(bad_req), "198.51.100.42")
+
+        no_client_req = SimpleNamespace(headers={"x-forwarded-for": "bogus"}, client=None)
+        self.assertEqual(get_client_ip(no_client_req), "unknown")
+
+    def test_per_ip_limit_enforced_and_invalid_forwarded_headers_cannot_bypass(self):
+        client = TestClient(main.app)
+        valid_analysis = analysis.AnalyzeResponse(
+            project_request="Build a bakery website.",
+            findings=[
+                analysis.RequirementFinding(
+                    requirement="Bakery website",
+                    classification="Confirmed",
+                    supporting_quote="bakery website",
+                    explanation="Explicitly stated.",
+                    evidence_status="verified",
+                )
+            ],
+        )
+
+        with patch.object(
+            main, "analyze_project_request", return_value=valid_analysis
+        ) as analyze_mock:
+            # Rotate 15 distinct invalid X-Forwarded-For strings; all map to "testclient".
+            for idx in range(15):
+                resp = client.post(
+                    "/api/analyze",
+                    headers={"X-Forwarded-For": f"spoof-string-{idx}"},
+                    json={"project_request": "Build a bakery website."},
+                )
+                self.assertEqual(resp.status_code, 200)
+
+            blocked = client.post(
+                "/api/analyze",
+                headers={"X-Forwarded-For": "spoof-string-999"},
+                json={"project_request": "Build a bakery website."},
+            )
+            self.assertEqual(blocked.status_code, 429)
+            self.assertIn("Retry-After", blocked.headers)
+            self.assertGreaterEqual(int(blocked.headers["Retry-After"]), 1)
+            self.assertEqual(analyze_mock.call_count, 15)
+
+    def test_global_limit_applies_across_ips_and_all_three_ai_endpoints_without_calling_gemini(self):
+        client = TestClient(main.app)
+        valid_analysis = analysis.AnalyzeResponse(
+            project_request="Build a modern bakery website.",
+            findings=[
+                analysis.RequirementFinding(
+                    requirement="Bakery website",
+                    classification="Confirmed",
+                    supporting_quote="bakery website",
+                    explanation="Explicitly requested.",
+                    evidence_status="verified",
+                )
+            ],
+        )
+        valid_clarifications = clarifications.ClarificationsResponse(questions=[])
+        valid_deliverables = deliverables.DeliverablesResponse(
+            project_request="Build a modern bakery website.",
+            deliverables=[],
+        )
+
+        finding_payload = [
+            {
+                "requirement": "Bakery website",
+                "classification": "Confirmed",
+                "supporting_quote": "bakery website",
+                "explanation": "Explicitly requested.",
+            }
+        ]
+
+        with (
+            patch.object(main, "analyze_project_request", return_value=valid_analysis) as m_analyze,
+            patch.object(main, "generate_clarifications", return_value=valid_clarifications) as m_clar,
+            patch.object(main, "generate_deliverables", return_value=valid_deliverables) as m_deliv,
+        ):
+            # 60 total requests spread evenly across 6 distinct valid IPs (10 each) and all 3 endpoints.
+            for idx in range(60):
+                ip = f"203.0.113.{(idx % 6) + 10}"
+                route_idx = idx % 3
+                if route_idx == 0:
+                    resp = client.post(
+                        "/api/analyze",
+                        headers={"X-Forwarded-For": ip},
+                        json={"project_request": "Build a modern bakery website."},
+                    )
+                elif route_idx == 1:
+                    resp = client.post(
+                        "/api/clarifications",
+                        headers={"X-Forwarded-For": ip},
+                        json={
+                            "project_request": "Build a modern bakery website.",
+                            "findings": finding_payload,
+                        },
+                    )
+                else:
+                    resp = client.post(
+                        "/api/deliverables",
+                        headers={"X-Forwarded-For": ip},
+                        json={
+                            "project_request": "Build a modern bakery website.",
+                            "findings": finding_payload,
+                        },
+                    )
+                self.assertEqual(resp.status_code, 200)
+
+            self.assertEqual(m_analyze.call_count, 20)
+            self.assertEqual(m_clar.call_count, 20)
+            self.assertEqual(m_deliv.call_count, 20)
+
+            # A brand-new 7th IP must still be rejected by the 60/60s global cap across all 3 endpoints.
+            for route, payload in (
+                ("/api/analyze", {"project_request": "Build a modern bakery website."}),
+                (
+                    "/api/clarifications",
+                    {
+                        "project_request": "Build a modern bakery website.",
+                        "findings": finding_payload,
+                    },
+                ),
+                (
+                    "/api/deliverables",
+                    {
+                        "project_request": "Build a modern bakery website.",
+                        "findings": finding_payload,
+                    },
+                ),
+            ):
+                resp = client.post(
+                    route,
+                    headers={"X-Forwarded-For": "198.51.100.200"},
+                    json=payload,
+                )
+                self.assertEqual(resp.status_code, 429)
+                self.assertIn("Retry-After", resp.headers)
+                self.assertIn("globally", resp.json()["detail"].lower())
+
+            # Rejected requests must never invoke any Gemini handler.
+            self.assertEqual(m_analyze.call_count, 20)
+            self.assertEqual(m_clar.call_count, 20)
+            self.assertEqual(m_deliv.call_count, 20)
+
+    def test_concurrent_requests_respect_per_ip_and_global_limits_without_race(self):
+        limiter = AIRateLimiter(
+            per_ip_max_requests=15,
+            per_ip_window_seconds=60,
+            global_max_requests=60,
+            global_window_seconds=60,
+        )
+
+        # 1) Race 40 threads on a single IP -> strictly 15 allowed, 25 rejected,
+        # and rejected per-IP hits do NOT burn the global quota beyond 15.
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            single_ip_results = list(
+                pool.map(lambda _: limiter.check_with_scope("203.0.113.1", now=1000.0), range(40))
+            )
+        self.assertEqual(sum(1 for ok, _, _ in single_ip_results if ok), 15)
+        self.assertEqual(
+            sum(1 for ok, _, scope in single_ip_results if not ok and scope == "ip"),
+            25,
+        )
+        self.assertEqual(len(limiter.global_limiter._hits["__global__"]), 15)
+
+        # 2) Race 100 more concurrent threads across 10 different IPs -> at most 45 more succeed (total 60).
+        ips = [f"203.0.113.{10 + (i % 10)}" for i in range(100)]
+        with ThreadPoolExecutor(max_workers=20) as pool:
+            multi_ip_results = list(
+                pool.map(lambda ip: limiter.check_with_scope(ip, now=1001.0), ips)
+            )
+        self.assertEqual(sum(1 for ok, _, _ in multi_ip_results if ok), 45)
+        self.assertEqual(
+            sum(1 for ok, _, scope in multi_ip_results if not ok and scope == "global"),
+            55,
+        )
+        self.assertEqual(len(limiter.global_limiter._hits["__global__"]), 60)
+
+    def test_tracked_ip_storage_stays_bounded_without_evicting_active_blocked_buckets(self):
+        limiter = SlidingWindowRateLimiter(
+            max_requests=2,
+            window_seconds=60,
+            max_tracked_ips=5,
+        )
+
+        # Exhaust IP A so it is actively blocked, then fill the remaining 4 slots inside the window.
+        self.assertEqual(limiter.check("192.0.2.1", now=100.0), (True, 0))
+        self.assertEqual(limiter.check("192.0.2.1", now=101.0), (True, 0))
+        self.assertEqual(limiter.check("192.0.2.1", now=102.0)[0], False)
+
+        for idx in range(2, 6):
+            self.assertEqual(limiter.check(f"192.0.2.{idx}", now=103.0), (True, 0))
+        self.assertEqual(len(limiter._hits), 5)
+
+        # Flooding additional untracked IPs inside the active window stays bounded and rejects overflow.
+        for idx in range(6, 20):
+            allowed, retry_after = limiter.check(f"192.0.2.{idx}", now=104.0)
+            self.assertFalse(allowed)
+            self.assertGreaterEqual(retry_after, 1)
+        self.assertEqual(len(limiter._hits), 5)
+
+        # Crucial anti-bypass check: blocked IP 192.0.2.1 was NOT evicted and remains blocked!
+        self.assertEqual(limiter.check("192.0.2.1", now=105.0)[0], False)
+
+        # Once the window expires, stale buckets are pruned and legitimate new IPs succeed cleanly.
+        self.assertEqual(limiter.check("192.0.2.99", now=170.0), (True, 0))
+        self.assertLessEqual(len(limiter._hits), 5)
+
+    def test_retry_after_returns_larger_duration_when_both_per_ip_and_global_limits_exhausted(self):
+        # Case 1: global retry wait > per-IP retry wait -> returns global duration & scope.
+        limiter2 = AIRateLimiter(
+            per_ip_max_requests=2,
+            per_ip_window_seconds=20,
+            global_max_requests=3,
+            global_window_seconds=100,
+        )
+        self.assertEqual(limiter2.check_with_scope("198.51.100.2", now=1000.0), (True, 0, None))
+        self.assertEqual(limiter2.check_with_scope("198.51.100.1", now=1010.0), (True, 0, None))
+        self.assertEqual(limiter2.check_with_scope("198.51.100.1", now=1011.0), (True, 0, None))
+
+        # At now=1015: IP_1 exhausted (window 20s from 1010 -> ~16s remaining),
+        # global exhausted (window 100s from 1000 -> ~86s remaining).
+        allowed, retry_after, scope = limiter2.check_with_scope("198.51.100.1", now=1015.0)
+        self.assertFalse(allowed)
+        self.assertEqual(scope, "global")
+        self.assertEqual(retry_after, 86)
+        self.assertEqual(len(limiter2.per_ip._hits["198.51.100.1"]), 2)
+        self.assertEqual(len(limiter2.global_limiter._hits["__global__"]), 3)
+
+        # Case 2: per-IP wait > global wait -> returns per-IP duration & scope.
+        limiter3 = AIRateLimiter(
+            per_ip_max_requests=2,
+            per_ip_window_seconds=100,
+            global_max_requests=3,
+            global_window_seconds=20,
+        )
+        self.assertEqual(limiter3.check_with_scope("198.51.100.2", now=1000.0), (True, 0, None))
+        self.assertEqual(limiter3.check_with_scope("198.51.100.1", now=1010.0), (True, 0, None))
+        self.assertEqual(limiter3.check_with_scope("198.51.100.1", now=1011.0), (True, 0, None))
+        allowed3, retry_after3, scope3 = limiter3.check_with_scope("198.51.100.1", now=1015.0)
+        self.assertFalse(allowed3)
+        self.assertEqual(scope3, "ip")
+        self.assertEqual(retry_after3, 96)
+
+    def test_environment_variable_bounds_fall_back_safely_on_invalid_or_excessive_values(self):
+        cases = [
+            ("", 15, 1000, 15),
+            ("0", 15, 1000, 15),
+            ("-5", 15, 1000, 15),
+            ("not-an-int", 15, 1000, 15),
+            ("3.14", 60, 3600, 60),
+            ("1000", 15, 1000, 1000),
+            ("1001", 15, 1000, 15),
+            ("999999999999999", 60, 3600, 60),
+            ("3600", 60, 3600, 3600),
+            ("3601", 60, 3600, 60),
+            ("10000", 60, 10000, 10000),
+            ("10001", 60, 10000, 60),
+        ]
+        for raw, default, max_val, expected in cases:
+            with patch.dict(os.environ, {"TEST_RATE_VAR": raw}, clear=False):
+                self.assertEqual(
+                    rate_limiter._read_positive_int(
+                        "TEST_RATE_VAR", default, max_value=max_val
+                    ),
+                    expected,
+                    f"Failed for raw={raw!r}, max_val={max_val}",
+                )
+
+        # Verify module defaults match documented specification.
+        self.assertEqual(rate_limiter.DEFAULT_RATE_LIMIT_MAX_REQUESTS, 15)
+        self.assertEqual(rate_limiter.DEFAULT_RATE_LIMIT_WINDOW_SECONDS, 60)
+        self.assertEqual(rate_limiter.DEFAULT_GLOBAL_RATE_LIMIT_MAX_REQUESTS, 60)
+        self.assertEqual(rate_limiter.DEFAULT_GLOBAL_RATE_LIMIT_WINDOW_SECONDS, 60)
+
+    def test_concurrent_http_requests_through_fastapi_dependency_enforces_per_ip_and_global_limits(self):
+        valid_analysis = analysis.AnalyzeResponse(
+            project_request="Build a modern bakery website.",
+            findings=[
+                analysis.RequirementFinding(
+                    requirement="Bakery website",
+                    classification="Confirmed",
+                    supporting_quote="bakery website",
+                    explanation="Explicitly requested.",
+                    evidence_status="verified",
+                )
+            ],
+        )
+        valid_clarifications = clarifications.ClarificationsResponse(questions=[])
+        valid_deliverables = deliverables.DeliverablesResponse(
+            project_request="Build a modern bakery website.",
+            deliverables=[],
+        )
+        finding_payload = [
+            {
+                "requirement": "Bakery website",
+                "classification": "Confirmed",
+                "supporting_quote": "bakery website",
+                "explanation": "Explicitly requested.",
+            }
+        ]
+
+        # 1) Single-IP concurrent burst against FastAPI route dependency: 24 -> 15 OK, 9 x 429.
+        with patch.object(
+            main, "analyze_project_request", return_value=valid_analysis
+        ) as m_single_analyze:
+            def _post_single_ip(_idx):
+                with TestClient(main.app) as thread_client:
+                    return thread_client.post(
+                        "/api/analyze",
+                        headers={"X-Forwarded-For": "203.0.113.55"},
+                        json={"project_request": "Build a modern bakery website."},
+                    )
+
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                single_resps = list(pool.map(_post_single_ip, range(24)))
+
+        self.assertEqual(sum(1 for r in single_resps if r.status_code == 200), 15)
+        rejected_single = [r for r in single_resps if r.status_code == 429]
+        self.assertEqual(len(rejected_single), 9)
+        for resp in rejected_single:
+            self.assertGreaterEqual(int(resp.headers["Retry-After"]), 1)
+        self.assertEqual(m_single_analyze.call_count, 15)
+
+        # 2) Multi-IP concurrent burst across all 3 endpoints: reset limiter cleanly,
+        # send 75 concurrent requests (6 IPs * 12-13 each <= 15 per IP, > 60 global).
+        ai_rate_limiter.reset()
+        with (
+            patch.object(main, "analyze_project_request", return_value=valid_analysis) as m_analyze,
+            patch.object(main, "generate_clarifications", return_value=valid_clarifications) as m_clar,
+            patch.object(main, "generate_deliverables", return_value=valid_deliverables) as m_deliv,
+        ):
+            def _post_multi_ip(idx: int):
+                ip = f"203.0.113.{(idx % 6) + 100}"
+                route_idx = idx % 3
+                with TestClient(main.app) as thread_client:
+                    if route_idx == 0:
+                        return thread_client.post(
+                            "/api/analyze",
+                            headers={"X-Forwarded-For": ip},
+                            json={"project_request": "Build a modern bakery website."},
+                        )
+                    if route_idx == 1:
+                        return thread_client.post(
+                            "/api/clarifications",
+                            headers={"X-Forwarded-For": ip},
+                            json={
+                                "project_request": "Build a modern bakery website.",
+                                "findings": finding_payload,
+                            },
+                        )
+                    return thread_client.post(
+                        "/api/deliverables",
+                        headers={"X-Forwarded-For": ip},
+                        json={
+                            "project_request": "Build a modern bakery website.",
+                            "findings": finding_payload,
+                        },
+                    )
+
+            with ThreadPoolExecutor(max_workers=15) as pool:
+                multi_resps = list(pool.map(_post_multi_ip, range(75)))
+
+        ok_count = sum(1 for r in multi_resps if r.status_code == 200)
+        rejected_multi = [r for r in multi_resps if r.status_code == 429]
+        self.assertEqual(ok_count, 60)
+        self.assertEqual(len(rejected_multi), 15)
+        for resp in rejected_multi:
+            self.assertGreaterEqual(int(resp.headers["Retry-After"]), 1)
+            self.assertIn("globally", resp.json()["detail"].lower())
+        self.assertEqual(
+            m_analyze.call_count + m_clar.call_count + m_deliv.call_count,
+            60,
+        )
 
 
 if __name__ == "__main__":

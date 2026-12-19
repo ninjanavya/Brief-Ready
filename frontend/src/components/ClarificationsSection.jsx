@@ -1,3 +1,9 @@
+import { useEffect, useRef, useState } from 'react'
+import {
+  copyClientFollowUpMessage,
+  formatClientFollowUpMessage,
+  resolveClientMessageActionState,
+} from '../utils/clientFollowUpMessage.js'
 import {
   getPreservedResultsRetryHint,
   resolveSectionDisplayState,
@@ -36,6 +42,88 @@ function ClarificationsSection({
     error,
     canGenerate: hasActionableFindings,
   })
+  const clientMessageAction = resolveClientMessageActionState({
+    questions,
+    isLoading,
+  })
+  const clientMessage = formatClientFollowUpMessage(questions)
+
+  const [copyFeedback, setCopyFeedback] = useState({
+    questionsRef: null,
+    status: 'idle',
+    error: '',
+  })
+  const copyStatus =
+    copyFeedback.questionsRef === questions ? copyFeedback.status : 'idle'
+  const copyError =
+    copyFeedback.questionsRef === questions ? copyFeedback.error : ''
+
+  const copyAttemptRef = useRef(0)
+  const copyResetTimerRef = useRef(null)
+
+  useEffect(() => {
+    copyAttemptRef.current += 1
+    if (copyResetTimerRef.current !== null) {
+      clearTimeout(copyResetTimerRef.current)
+      copyResetTimerRef.current = null
+    }
+  }, [questions])
+
+  useEffect(() => {
+    return () => {
+      if (copyResetTimerRef.current !== null) {
+        clearTimeout(copyResetTimerRef.current)
+      }
+    }
+  }, [])
+
+  async function handleCopyClientMessage() {
+    if (clientMessageAction.disabled) {
+      return
+    }
+    if (copyResetTimerRef.current !== null) {
+      clearTimeout(copyResetTimerRef.current)
+      copyResetTimerRef.current = null
+    }
+
+    const targetQuestions = questions
+    const attemptId = ++copyAttemptRef.current
+    const result = await copyClientFollowUpMessage({
+      questions: targetQuestions,
+      onStatusChange: (nextStatus) => {
+        setCopyFeedback((current) => ({
+          questionsRef: targetQuestions,
+          status: nextStatus,
+          error:
+            nextStatus === 'copied'
+              ? ''
+              : current.questionsRef === targetQuestions
+                ? current.error
+                : '',
+        }))
+      },
+      onErrorChange: (nextError) => {
+        setCopyFeedback((current) => ({
+          questionsRef: targetQuestions,
+          status: current.questionsRef === targetQuestions ? current.status : 'idle',
+          error: nextError,
+        }))
+      },
+      isCurrentAttempt: () => copyAttemptRef.current === attemptId,
+    })
+
+    if (result.ok && copyAttemptRef.current === attemptId) {
+      copyResetTimerRef.current = setTimeout(() => {
+        if (copyAttemptRef.current === attemptId) {
+          setCopyFeedback((current) =>
+            current.questionsRef === targetQuestions
+              ? { questionsRef: targetQuestions, status: 'idle', error: '' }
+              : current,
+          )
+        }
+      }, 2500)
+    }
+  }
 
   return (
     <section
@@ -177,6 +265,48 @@ function ClarificationsSection({
             )
           })}
         </ol>
+      )}
+
+      {clientMessageAction.showButton && (
+        <div className="mt-5 border-t border-slate-100 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-slate-500">
+              Ready-to-send client follow-up message containing all listed questions.
+            </p>
+            <div className="flex flex-wrap items-center gap-2.5">
+              {copyStatus === 'copied' && (
+                <span
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 ring-1 ring-inset ring-emerald-600/20"
+                >
+                  Copied!
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={handleCopyClientMessage}
+                disabled={clientMessageAction.disabled}
+                className="inline-flex items-center justify-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 transition hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                Copy Client Message
+              </button>
+            </div>
+          </div>
+
+          {copyStatus === 'error' && (
+            <div
+              role="alert"
+              className="mt-3 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+            >
+              <p className="font-semibold">Unable to copy client message</p>
+              <p className="mt-1">{copyError}</p>
+              <pre className="mt-2 select-all whitespace-pre-wrap break-words rounded border border-rose-200 bg-white p-3 font-sans text-xs leading-relaxed text-slate-800">
+                {clientMessage}
+              </pre>
+            </div>
+          )}
+        </div>
       )}
     </section>
   )
